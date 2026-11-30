@@ -131,6 +131,8 @@ class MainActivity : Activity() {
         const val DASH_PRICE = "sensor.zonneplan_current_electricity_tariff"
         const val DASH_CHARGE_LIMIT = "number.skoda_elroq_charge_limit"
         const val DASH_CAR_BATTERY = "sensor.skoda_elroq_battery_percentage"
+        /** Nieuwe Škoda-integratie (sneller bijgewerkt); heeft voorrang op MySkoda als hij een waarde heeft. */
+        const val DASH_CAR_BATTERY_NEW = "sensor.voortuin_elroq_laadtoestand_batterij"
 
         /** Bronnen van de receiver die de app toont: naam in de Denon → naam in de app (in deze volgorde). */
         val RECEIVER_SOURCES = listOf(
@@ -3586,26 +3588,41 @@ class MainActivity : Activity() {
 
     /** Laadstatus volgens de auto zelf (MySkoda), los van welke laadpaal. */
     private class SkodaCharge(val charging: Boolean, val kw: Double?, val minutesLeft: Int?, val type: String?,
-                              val plugged: Boolean?, val state: String)
+                              val plugged: Boolean?, val state: String, val battery: Double? = null, val rangeKm: Double? = null)
 
     private fun skodaCharging(): SkodaCharge {
-        val tpl = "{% for e in integration_entities('myskoda') if e.startswith('sensor.') or e.startswith('binary_sensor.') %}" +
-            "{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}"
-        val rows = runCatching {
+        // Nieuwe Škoda-integratie (Nederlandse namen, bijv. sensor.voortuin_elroq_laadstatus): gevonden via het apparaat
+        // van de "…_laadstatus"-sensor. Die wordt vaker bijgewerkt dan MySkoda en heeft daarom voorrang.
+        val tplNew = "{% set s = states.sensor | selectattr('entity_id','search','elroq.*_laadstatus$') | map(attribute='entity_id') | list %}" +
+            "{% if s %}{% for e in device_entities(device_id(s[0])) %}" +
+            "N|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}{% endif %}"
+        val tpl = tplNew + "{% for e in integration_entities('myskoda') if e.startswith('sensor.') or e.startswith('binary_sensor.') %}" +
+            "M|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}"
+        val all = runCatching {
             haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString())
-                .lines().filter { it.contains('|') }.map { it.split('|') }
+                .lines().filter { it.count { c -> c == '|' } >= 3 }.map { it.split('|') }
         }.getOrDefault(emptyList())
+        fun ok(v: String?) = v != null && v != "unknown" && v != "unavailable" && v.isNotBlank()
+        val nRows = all.filter { it[0] == "N" }.map { it.drop(1) }
+        val rows = all.filter { it[0] == "M" }.map { it.drop(1) }
+        fun nrow(vararg keys: String) = nRows.firstOrNull { r -> keys.any { it in r[0] } && ok(r.getOrNull(1)) }
         fun row(vararg keys: String) = rows.firstOrNull { r -> keys.any { it in r[0] } }
-        val stateRow = row("charging_state", "charging_status", "charge_state")
+        val stateRow = nrow("_laadstatus") ?: row("charging_state", "charging_status", "charge_state")
         val st = stateRow?.getOrNull(1).orEmpty().lowercase(NL)
         val charging = st == "charging" || (st.contains("charging") && listOf("ready", "not", "conserv", "connect").none { it in st })
-        val kw = row("charging_power", "charge_power")?.let { r ->
+        val kw = (nrow("_laadvermogen") ?: row("charging_power", "charge_power"))?.let { r ->
             r[1].toDoubleOrNull()?.let { if (r.getOrNull(2) == "W") it / 1000 else it }
         }
-        val left = row("remaining_charging_time", "remaining_charge_time", "charging_time_left", "time_to_full")?.let { r ->
+        // Nieuwe integratie: tijdstip "volledig geladen" (ISO-tijd) → minuten vanaf nu
+        val leftNew = nrow("tot_volledig_geladen", "_volledig_geladen")?.getOrNull(1)?.let { iso ->
+            runCatching { java.time.OffsetDateTime.parse(iso).toInstant().toEpochMilli() }.getOrNull()
+        }?.let { ((it - System.currentTimeMillis()) / 60_000).toInt() }?.takeIf { it > 0 }
+        val left = leftNew ?: row("remaining_charging_time", "remaining_charge_time", "charging_time_left", "time_to_full")?.let { r ->
             r[1].toDoubleOrNull()?.let { v -> when (r.getOrNull(2)) { "h" -> (v * 60).toInt(); "s" -> (v / 60).toInt(); else -> v.toInt() } }
         }
-        val type = row("charge_type", "charging_type")?.getOrNull(1)?.uppercase(NL)?.takeIf { it == "AC" || it == "DC" }
+        val type = (nrow("_laadtype") ?: row("charge_type", "charging_type"))?.getOrNull(1)?.uppercase(NL)?.takeIf { it == "AC" || it == "DC" }
+        val battery = (nrow("laadtoestand_batterij") ?: row("battery_percentage"))?.getOrNull(1)?.toDoubleOrNull()
+        val rangeKm = (nrow("elektrisch_bereik") ?: row("_range"))?.getOrNull(1)?.toDoubleOrNull()
         // Stekker in de auto (los van welke laadpaal): binaire sensor, anders afgeleid van de laadstatus
         val plugRow = rows.firstOrNull { r -> r[0].startsWith("binary_sensor.") &&
             listOf("charger_connected", "plugged", "cable_connected", "charging_cable", "plug_connected").any { it in r[0] } }
@@ -3616,7 +3633,7 @@ class MainActivity : Activity() {
                 charging || "conserv" in st || "ready" in st -> true
                 else -> null
             }
-        return SkodaCharge(charging, kw, left, type, plugged, st)
+        return SkodaCharge(charging, kw, left, type, plugged, st, battery, rangeKm)
     }
 
     /** Keuzelijst "Slim laden" van de Peblar (eigen laadschema van de paal); null = niet gevonden. */
@@ -4250,7 +4267,7 @@ class MainActivity : Activity() {
                 val unit = o.optJSONObject("attributes")?.optString("unit_of_measurement")
                 v?.let { if (unit == "W") it / 1000 else it }
             }
-            val bat = stateOf(DASH_CAR_BATTERY)
+            val bat = stateOf(DASH_CAR_BATTERY_NEW)?.takeIf { it.optString("state").toDoubleOrNull() != null } ?: stateOf(DASH_CAR_BATTERY)
             val swState = sw?.let { stateOf(it) }
             val sk = skodaCharging()
             val loc = runCatching { carWhere() }.getOrNull()
@@ -4262,7 +4279,7 @@ class MainActivity : Activity() {
                 JSONObject(haRequest("GET", "/api/config/automation/config/$CAR_AUTOMATION_ID", null))
             }.getOrNull()
             runOnUiThread {
-                val b = bat?.optString("state")?.toDoubleOrNull()
+                val b = sk.battery ?: bat?.optString("state")?.toDoubleOrNull()
                 carBattery.text = if (b != null) "${b.toInt()}%" else "—"
                 carLocation.text = loc ?: "📍 Locatie onbekend (MySkoda geeft geen positie)"
                 // Status van de laadpaal zelf (Peblar): laden / gepauzeerd / geen auto
@@ -4956,7 +4973,7 @@ class MainActivity : Activity() {
             try {
                 val ids = listOf(
                     DASH_THERMOSTAT, DASH_HEATER, DASH_RECEIVER, DASH_POWER,
-                    DASH_PRICE, DASH_CHARGE_LIMIT, DASH_CAR_BATTERY,
+                    DASH_PRICE, DASH_CHARGE_LIMIT, DASH_CAR_BATTERY, DASH_CAR_BATTERY_NEW,
                 )
                 val results = ids.map { id ->
                     id to runCatching { JSONObject(haRequest("GET", "/api/states/$id", null)) }
@@ -4992,7 +5009,7 @@ class MainActivity : Activity() {
             showPower(ok[DASH_POWER])
             showCrypto()
             showPrice(ok[DASH_PRICE])
-            showCharge(ok[DASH_CHARGE_LIMIT], ok[DASH_CAR_BATTERY])
+            showCharge(ok[DASH_CHARGE_LIMIT], ok[DASH_CAR_BATTERY_NEW]?.takeIf { it.optString("state").toDoubleOrNull() != null } ?: ok[DASH_CAR_BATTERY])
         } finally {
             updatingDash = false
         }
