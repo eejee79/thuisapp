@@ -131,7 +131,7 @@ class MainActivity : Activity() {
         const val DASH_PRICE = "sensor.zonneplan_current_electricity_tariff"
         const val DASH_CHARGE_LIMIT = "number.skoda_elroq_charge_limit"
         const val DASH_CAR_BATTERY = "sensor.skoda_elroq_battery_percentage"
-        /** Nieuwe Škoda-integratie (sneller bijgewerkt); heeft voorrang op MySkoda als hij een waarde heeft. */
+        /** Accu-% uit de Škoda-integratie (MySkoda is verwijderd). */
         const val DASH_CAR_BATTERY_NEW = "sensor.voortuin_elroq_laadtoestand_batterij"
 
         /** Bronnen van de receiver die de app toont: naam in de Denon → naam in de app (in deze volgorde). */
@@ -3539,9 +3539,13 @@ class MainActivity : Activity() {
 
     private fun hhmm(m: Int) = "%02d:%02d".format(m / 60, m % 60)
 
-    /** MySkoda: (schakelaar "laden" van de auto, knop "wakker maken"). Om een slapende auto te laten starten. */
+    /** Entiteiten van de auto in de Škoda-integratie, gevonden via het apparaat van de "…_laadstatus"-sensor. */
+    private val SKODA_ENTS = "{% set s = states.sensor | selectattr('entity_id','search','elroq.*_laadstatus$') | map(attribute='entity_id') | list %}" +
+        "{% set ents = device_entities(device_id(s[0])) if s else [] %}"
+
+    /** Škoda: (schakelaar "laden" van de auto, knop "wakker maken"), als de integratie die heeft. MySkoda wordt niet meer gebruikt. */
     private fun skodaEntities(): Pair<String?, String?> {
-        val tpl = "{% for e in integration_entities('myskoda') %}{{ e }}\n{% endfor %}"
+        val tpl = SKODA_ENTS + "{% for e in ents %}{{ e }}\n{% endfor %}"
         val ids = runCatching {
             haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).lines().map { it.trim() }.filter { it.isNotEmpty() }
         }.getOrDefault(emptyList())
@@ -3555,9 +3559,9 @@ class MainActivity : Activity() {
     @Volatile private var carLatLon: Pair<Double, Double>? = null
     @Volatile private var carAddrCache: Triple<Double, Double, String>? = null
 
-    /** Positie van de auto via de device_tracker van MySkoda: "Thuis", een zone, of het adres (omgezet op de telefoon). */
+    /** Positie van de auto via een device_tracker van de Škoda-integratie (als die er is): "Thuis", een zone, of het adres. */
     private fun carWhere(): String? {
-        val tpl = "{% for e in integration_entities('myskoda') if e.startswith('device_tracker.') %}" +
+        val tpl = SKODA_ENTS + "{% for e in ents if e.startswith('device_tracker.') %}" +
             "{{ states(e) }}|{{ state_attr(e, 'latitude') }}|{{ state_attr(e, 'longitude') }}|{{ as_timestamp(states[e].last_changed) | int(0) }}\n{% endfor %}"
         val row = haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString())
             .lines().firstOrNull { it.count { c -> c == '|' } >= 3 }?.split('|') ?: return null
@@ -3586,18 +3590,17 @@ class MainActivity : Activity() {
             (if (zone != null && addr != null) " · $addr" else "") + since + (if (carLatLon != null) "  ›" else "")
     }
 
-    /** Laadstatus volgens de auto zelf (MySkoda), los van welke laadpaal. */
+    /** Laadstatus volgens de auto zelf (Škoda-integratie), los van welke laadpaal. */
     private class SkodaCharge(val charging: Boolean, val kw: Double?, val minutesLeft: Int?, val type: String?,
                               val plugged: Boolean?, val state: String, val battery: Double? = null, val rangeKm: Double? = null)
 
     private fun skodaCharging(): SkodaCharge {
         // Nieuwe Škoda-integratie (Nederlandse namen, bijv. sensor.voortuin_elroq_laadstatus): gevonden via het apparaat
-        // van de "…_laadstatus"-sensor. Die wordt vaker bijgewerkt dan MySkoda en heeft daarom voorrang.
+        // van de "…_laadstatus"-sensor (MySkoda is verwijderd).
         val tplNew = "{% set s = states.sensor | selectattr('entity_id','search','elroq.*_laadstatus$') | map(attribute='entity_id') | list %}" +
             "{% if s %}{% for e in device_entities(device_id(s[0])) %}" +
             "N|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}{% endif %}"
-        val tpl = tplNew + "{% for e in integration_entities('myskoda') if e.startswith('sensor.') or e.startswith('binary_sensor.') %}" +
-            "M|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}"
+        val tpl = tplNew
         val all = runCatching {
             haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString())
                 .lines().filter { it.count { c -> c == '|' } >= 3 }.map { it.split('|') }
@@ -3690,7 +3693,7 @@ class MainActivity : Activity() {
             textSize = 14f; setTextColor(0xFFB0B0B0.toInt())
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        // Waar staat de auto (MySkoda): thuis, of het adres; tik = Google Maps
+        // Waar staat de auto (Škoda-integratie, als die een positie geeft): thuis, of het adres; tik = Google Maps
         carLocation = TextView(this).apply {
             textSize = 14f; setTextColor(0xFFE0E0E0.toInt()); text = "📍 Locatie ophalen…"
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -3715,7 +3718,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(label("🚗  Škoda Elroq").apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-            addView(label("limiet ").apply { textSize = 12f })
+            carLimitLabel = label("limiet ").apply { textSize = 12f }
+            addView(carLimitLabel)
             addView(chargeCard.big)
         })
         // Regel 2: accu-% met de status ernaast
@@ -3978,10 +3982,10 @@ class MainActivity : Activity() {
     }
     @Volatile private var nearSeq = 0
 
-    /** Positie van de auto (MySkoda) of van huis (HA-instellingen): (lat, lon, omschrijving). */
+    /** Positie van de auto (Škoda-integratie, als die een positie geeft) of van huis (HA-instellingen): (lat, lon, omschrijving). */
     private fun nearOrigin(): Triple<Double, Double, String>? {
         if (nearMode == 1) {
-            val tpl = "{% for e in integration_entities('myskoda') if e.startswith('device_tracker.') %}" +
+            val tpl = SKODA_ENTS + "{% for e in ents if e.startswith('device_tracker.') %}" +
                 "{{ state_attr(e, 'latitude') }}|{{ state_attr(e, 'longitude') }}\n{% endfor %}"
             runCatching {
                 haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).lines()
@@ -4267,11 +4271,11 @@ class MainActivity : Activity() {
                 val unit = o.optJSONObject("attributes")?.optString("unit_of_measurement")
                 v?.let { if (unit == "W") it / 1000 else it }
             }
-            val bat = stateOf(DASH_CAR_BATTERY_NEW)?.takeIf { it.optString("state").toDoubleOrNull() != null } ?: stateOf(DASH_CAR_BATTERY)
+            val bat = stateOf(DASH_CAR_BATTERY_NEW)
             val swState = sw?.let { stateOf(it) }
             val sk = skodaCharging()
             val loc = runCatching { carWhere() }.getOrNull()
-            val limit = stateOf(DASH_CHARGE_LIMIT)
+            val limit: JSONObject? = null   // laadlimiet kwam van MySkoda (verwijderd); de Škoda-integratie heeft er geen
             val price = stateOf(DASH_PRICE)
             runOnUiThread { showCharge(limit, bat); showCarPrices(price) }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
@@ -4281,10 +4285,12 @@ class MainActivity : Activity() {
             runOnUiThread {
                 val b = sk.battery ?: bat?.optString("state")?.toDoubleOrNull()
                 carBattery.text = if (b != null) "${b.toInt()}%" else "—"
-                carLocation.text = loc ?: "📍 Locatie onbekend (MySkoda geeft geen positie)"
+                // Geen positie beschikbaar (de Škoda-integratie geeft er geen): regel verbergen
+                carLocation.text = loc ?: ""
+                carLocation.visibility = if (loc == null) View.GONE else View.VISIBLE
                 // Status van de laadpaal zelf (Peblar): laden / gepauzeerd / geen auto
                 val charging = if (pst != null) pst == "charging" else swState?.optString("state") == "on"
-                // Eindtijd volgens de auto (MySkoda: resterende laadtijd)
+                // Eindtijd volgens de auto (Škoda-integratie: tijd tot volledig geladen)
                 val endTxt = sk.minutesLeft?.takeIf { it > 0 && (charging || sk.charging) }?.let {
                     val end = java.util.Calendar.getInstance().apply { add(java.util.Calendar.MINUTE, it) }
                     val sameDay = end.get(java.util.Calendar.DAY_OF_YEAR) == java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR)
@@ -4332,6 +4338,8 @@ class MainActivity : Activity() {
                 }
                 val active = auto?.optString("state") == "on"
                 carArmed = active
+                // Automatisering bevat nog MySkoda-acties (wekken/laden) die niet meer bestaan: opnieuw schrijven
+                if (carSkoda.first == null && carSkoda.second == null && cfg?.toString()?.contains("skoda_elroq") == true) carNeedsRewrite = true
                 if (carNeedsRewrite) {
                     carNeedsRewrite = false
                     // Automatisering opnieuw schrijven met de juiste laadschakelaar (of uitzetten)
@@ -4973,7 +4981,7 @@ class MainActivity : Activity() {
             try {
                 val ids = listOf(
                     DASH_THERMOSTAT, DASH_HEATER, DASH_RECEIVER, DASH_POWER,
-                    DASH_PRICE, DASH_CHARGE_LIMIT, DASH_CAR_BATTERY, DASH_CAR_BATTERY_NEW,
+                    DASH_PRICE, DASH_CAR_BATTERY_NEW,
                 )
                 val results = ids.map { id ->
                     id to runCatching { JSONObject(haRequest("GET", "/api/states/$id", null)) }
@@ -5009,7 +5017,7 @@ class MainActivity : Activity() {
             showPower(ok[DASH_POWER])
             showCrypto()
             showPrice(ok[DASH_PRICE])
-            showCharge(ok[DASH_CHARGE_LIMIT], ok[DASH_CAR_BATTERY_NEW]?.takeIf { it.optString("state").toDoubleOrNull() != null } ?: ok[DASH_CAR_BATTERY])
+            showCharge(null, ok[DASH_CAR_BATTERY_NEW])
         } finally {
             updatingDash = false
         }
@@ -5371,7 +5379,14 @@ class MainActivity : Activity() {
         runCatching { OffsetDateTime.parse(s).toInstant().toEpochMilli() }.getOrNull()
             ?: runCatching { Instant.parse(s).toEpochMilli() }.getOrNull()
 
+    private var carLimitLabel: TextView? = null
+
     private fun showCharge(o: JSONObject?, battery: JSONObject?) {
+        // Geen laadlimiet beschikbaar (MySkoda verwijderd): limiet en schuif verbergen; instellen kan in de Škoda-app
+        val has = o != null
+        carLimitLabel?.visibility = if (has) View.VISIBLE else View.GONE
+        chargeCard.big.visibility = if (has) View.VISIBLE else View.GONE
+        chargeSlider.seek.visibility = if (has) View.VISIBLE else View.GONE
         if (o == null) {
             chargeCard.big.text = "—"
             chargeCard.sub.text = "Niet bereikbaar"
