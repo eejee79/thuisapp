@@ -3540,7 +3540,7 @@ class MainActivity : Activity() {
     private fun hhmm(m: Int) = "%02d:%02d".format(m / 60, m % 60)
 
     /** Entiteiten van de auto in de Škoda-integratie, gevonden via het apparaat van de "…_laadstatus"-sensor. */
-    private val SKODA_ENTS = "{% set s = states.sensor | selectattr('entity_id','search','elroq.*_laadstatus$') | map(attribute='entity_id') | list %}" +
+    private val SKODA_ENTS = "{% set s = states.sensor | selectattr('entity_id','search','(elroq|skoda|enyaq).*(_laadstatus|_charging_state|_charge_state)$') | map(attribute='entity_id') | list %}" +
         "{% set ents = device_entities(device_id(s[0])) if s else [] %}"
 
     /** Škoda: (schakelaar "laden" van de auto, knop "wakker maken"), als de integratie die heeft. MySkoda wordt niet meer gebruikt. */
@@ -3552,8 +3552,11 @@ class MainActivity : Activity() {
         val sw = ids.firstOrNull { it.startsWith("switch.") && it.endsWith("_charging") }
             ?: ids.firstOrNull { it.startsWith("switch.") && "charg" in it && listOf("care", "reduced", "unlock", "auto").none { x -> x in it } }
         val wake = ids.firstOrNull { it.startsWith("button.") && "wake" in it }
+        // Laadlimiet (number) als de integratie die heeft: officieel vanaf HA 2026.12, onofficieel al eerder
+        carLimitEntity = ids.firstOrNull { it.startsWith("number.") && listOf("limit", "limiet", "target_soc", "target_state").any { k -> k in it } }
         return sw to wake
     }
+    @Volatile private var carLimitEntity: String? = null
 
     private lateinit var carLocation: TextView
     @Volatile private var carLatLon: Pair<Double, Double>? = null
@@ -3597,9 +3600,8 @@ class MainActivity : Activity() {
     private fun skodaCharging(): SkodaCharge {
         // Nieuwe Škoda-integratie (Nederlandse namen, bijv. sensor.voortuin_elroq_laadstatus): gevonden via het apparaat
         // van de "…_laadstatus"-sensor (MySkoda is verwijderd).
-        val tplNew = "{% set s = states.sensor | selectattr('entity_id','search','elroq.*_laadstatus$') | map(attribute='entity_id') | list %}" +
-            "{% if s %}{% for e in device_entities(device_id(s[0])) %}" +
-            "N|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}{% endif %}"
+        val tplNew = SKODA_ENTS + "{% for e in ents %}" +
+            "N|{{ e }}|{{ states(e) }}|{{ state_attr(e, 'unit_of_measurement') }}\n{% endfor %}"
         val tpl = tplNew
         val all = runCatching {
             haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString())
@@ -3610,25 +3612,29 @@ class MainActivity : Activity() {
         val rows = all.filter { it[0] == "M" }.map { it.drop(1) }
         fun nrow(vararg keys: String) = nRows.firstOrNull { r -> keys.any { it in r[0] } && ok(r.getOrNull(1)) }
         fun row(vararg keys: String) = rows.firstOrNull { r -> keys.any { it in r[0] } }
-        val stateRow = nrow("_laadstatus") ?: row("charging_state", "charging_status", "charge_state")
+        val stateRow = nrow("_laadstatus", "_charging_state", "_charge_state", "_charging_status") ?: row("charging_state", "charging_status", "charge_state")
         val st = stateRow?.getOrNull(1).orEmpty().lowercase(NL)
         val charging = st == "charging" || (st.contains("charging") && listOf("ready", "not", "conserv", "connect").none { it in st })
-        val kw = (nrow("_laadvermogen") ?: row("charging_power", "charge_power"))?.let { r ->
+        val kw = (nrow("_laadvermogen", "charging_power", "charge_power") ?: row("charging_power", "charge_power"))?.let { r ->
             r[1].toDoubleOrNull()?.let { if (r.getOrNull(2) == "W") it / 1000 else it }
         }
         // Nieuwe integratie: tijdstip "volledig geladen" (ISO-tijd) → minuten vanaf nu
-        val leftNew = nrow("tot_volledig_geladen", "_volledig_geladen")?.getOrNull(1)?.let { iso ->
-            runCatching { java.time.OffsetDateTime.parse(iso).toInstant().toEpochMilli() }.getOrNull()
-        }?.let { ((it - System.currentTimeMillis()) / 60_000).toInt() }?.takeIf { it > 0 }
+        // Eindtijd: als tijdstip (ISO) of als resterende minuten/uren
+        val leftRow = nrow("tot_volledig_geladen", "_volledig_geladen", "time_to_full", "remaining_charging_time", "remaining_charge_time")
+        val leftNew = leftRow?.let { r ->
+            runCatching { java.time.OffsetDateTime.parse(r[1]).toInstant().toEpochMilli() }.getOrNull()
+                ?.let { ((it - System.currentTimeMillis()) / 60_000).toInt() }
+                ?: r[1].toDoubleOrNull()?.let { v -> when (r.getOrNull(2)) { "h" -> (v * 60).toInt(); "s" -> (v / 60).toInt(); else -> v.toInt() } }
+        }?.takeIf { it > 0 }
         val left = leftNew ?: row("remaining_charging_time", "remaining_charge_time", "charging_time_left", "time_to_full")?.let { r ->
             r[1].toDoubleOrNull()?.let { v -> when (r.getOrNull(2)) { "h" -> (v * 60).toInt(); "s" -> (v / 60).toInt(); else -> v.toInt() } }
         }
-        val type = (nrow("_laadtype") ?: row("charge_type", "charging_type"))?.getOrNull(1)?.uppercase(NL)?.takeIf { it == "AC" || it == "DC" }
-        val battery = (nrow("laadtoestand_batterij") ?: row("battery_percentage"))?.getOrNull(1)?.toDoubleOrNull()
-        val rangeKm = (nrow("elektrisch_bereik") ?: row("_range"))?.getOrNull(1)?.toDoubleOrNull()
+        val type = (nrow("_laadtype", "charge_type", "charging_type") ?: row("charge_type", "charging_type"))?.getOrNull(1)?.uppercase(NL)?.takeIf { it == "AC" || it == "DC" }
+        val battery = (nrow("laadtoestand_batterij", "battery_percentage", "state_of_charge", "battery_level", "_soc") ?: row("battery_percentage"))?.getOrNull(1)?.toDoubleOrNull()
+        val rangeKm = (nrow("elektrisch_bereik", "electric_range", "_range") ?: row("_range"))?.getOrNull(1)?.toDoubleOrNull()
         // Stekker in de auto (los van welke laadpaal): binaire sensor, anders afgeleid van de laadstatus
-        val plugRow = rows.firstOrNull { r -> r[0].startsWith("binary_sensor.") &&
-            listOf("charger_connected", "plugged", "cable_connected", "charging_cable", "plug_connected").any { it in r[0] } }
+        val plugRow = (nRows + rows).firstOrNull { r -> r[0].startsWith("binary_sensor.") &&
+            listOf("charger_connected", "plugged", "cable_connected", "charging_cable", "plug_connected", "laadkabel", "stekker").any { it in r[0] } }
         val plugged = plugRow?.getOrNull(1)?.let { it == "on" }
             ?: when {
                 st.isEmpty() || st == "unknown" || st == "unavailable" -> null
@@ -4275,9 +4281,9 @@ class MainActivity : Activity() {
             val swState = sw?.let { stateOf(it) }
             val sk = skodaCharging()
             val loc = runCatching { carWhere() }.getOrNull()
-            val limit: JSONObject? = null   // laadlimiet kwam van MySkoda (verwijderd); de Škoda-integratie heeft er geen
+            val limit = carLimitEntity?.let { stateOf(it) }?.takeIf { it.optString("state").toDoubleOrNull() != null }
             val price = stateOf(DASH_PRICE)
-            runOnUiThread { showCharge(limit, bat); showCarPrices(price) }
+            runOnUiThread { showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price) }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
             val cfg = runCatching {
                 JSONObject(haRequest("GET", "/api/config/automation/config/$CAR_AUTOMATION_ID", null))
@@ -4960,7 +4966,7 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this)
                 .setTitle("Laadlimiet naar ${v.toInt()}%?")
                 .setPositiveButton("Ja, wijzigen") { _, _ ->
-                    haService("number", "set_value", JSONObject().put("entity_id", DASH_CHARGE_LIMIT).put("value", v))
+                    carLimitEntity?.let { haService("number", "set_value", JSONObject().put("entity_id", it).put("value", v)) }
                 }
                 .setNegativeButton("Annuleren") { _, _ -> chargeSlider.release(); refreshCar() }
                 .setOnCancelListener { chargeSlider.release(); refreshCar() }
@@ -4981,7 +4987,7 @@ class MainActivity : Activity() {
             try {
                 val ids = listOf(
                     DASH_THERMOSTAT, DASH_HEATER, DASH_RECEIVER, DASH_POWER,
-                    DASH_PRICE, DASH_CAR_BATTERY_NEW,
+                    DASH_PRICE,
                 )
                 val results = ids.map { id ->
                     id to runCatching { JSONObject(haRequest("GET", "/api/states/$id", null)) }
@@ -5017,7 +5023,6 @@ class MainActivity : Activity() {
             showPower(ok[DASH_POWER])
             showCrypto()
             showPrice(ok[DASH_PRICE])
-            showCharge(null, ok[DASH_CAR_BATTERY_NEW])
         } finally {
             updatingDash = false
         }
