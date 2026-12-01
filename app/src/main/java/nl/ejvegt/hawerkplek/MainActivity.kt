@@ -3540,7 +3540,7 @@ class MainActivity : Activity() {
     private fun hhmm(m: Int) = "%02d:%02d".format(m / 60, m % 60)
 
     /** Entiteiten van de auto in de Škoda-integratie, gevonden via het apparaat van de "…_laadstatus"-sensor. */
-    private val SKODA_ENTS = "{% set s = states.sensor | selectattr('entity_id','search','(elroq|skoda|enyaq).*(_laadstatus|_charging_state|_charge_state)$') | map(attribute='entity_id') | list %}" +
+    private val SKODA_ENTS = "{% set s = states | selectattr('entity_id','search','(elroq|skoda|enyaq).*(_laadstatus|_charging_state|_charge_state|_aan_het_laden|_batterijniveau|_laadtoestand_batterij)$') | map(attribute='entity_id') | list %}" +
         "{% set ents = device_entities(device_id(s[0])) if s else [] %}"
 
     /** Škoda: (schakelaar "laden" van de auto, knop "wakker maken"), als de integratie die heeft. MySkoda wordt niet meer gebruikt. */
@@ -3549,9 +3549,9 @@ class MainActivity : Activity() {
         val ids = runCatching {
             haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).lines().map { it.trim() }.filter { it.isNotEmpty() }
         }.getOrDefault(emptyList())
-        val sw = ids.firstOrNull { it.startsWith("switch.") && it.endsWith("_charging") }
+        val sw = ids.firstOrNull { it.startsWith("switch.") && (it.endsWith("_charging") || it.endsWith("_laden")) }
             ?: ids.firstOrNull { it.startsWith("switch.") && "charg" in it && listOf("care", "reduced", "unlock", "auto").none { x -> x in it } }
-        val wake = ids.firstOrNull { it.startsWith("button.") && "wake" in it }
+        val wake = ids.firstOrNull { it.startsWith("button.") && ("wake" in it || "wakker" in it) }
         // Laadlimiet (number) als de integratie die heeft: officieel vanaf HA 2026.12, onofficieel al eerder
         carLimitEntity = ids.firstOrNull { it.startsWith("number.") && listOf("limit", "limiet", "target_soc", "target_state").any { k -> k in it } }
         return sw to wake
@@ -3613,14 +3613,26 @@ class MainActivity : Activity() {
         fun nrow(vararg keys: String) = nRows.firstOrNull { r -> keys.any { it in r[0] } && ok(r.getOrNull(1)) }
         fun row(vararg keys: String) = rows.firstOrNull { r -> keys.any { it in r[0] } }
         val stateRow = nrow("_laadstatus", "_charging_state", "_charge_state", "_charging_status") ?: row("charging_state", "charging_status", "charge_state")
-        val st = stateRow?.getOrNull(1).orEmpty().lowercase(NL)
+        // Geen laadstatus-sensor (Škoda API Connect): afleiden uit "aan het laden" en de laadkabel
+        val chargingBin = nRows.firstOrNull { it[0].startsWith("binary_sensor.") && (it[0].endsWith("_aan_het_laden") || it[0].endsWith("_charging")) }
+            ?.getOrNull(1)?.let { it == "on" }
+        val cableBin = nRows.firstOrNull { it[0].startsWith("binary_sensor.") && (it[0].endsWith("_laadkabel") || it[0].endsWith("_charging_cable")) }
+            ?.getOrNull(1)?.let { it == "on" }
+        val st = stateRow?.getOrNull(1).orEmpty().lowercase(NL).ifEmpty {
+            when {
+                chargingBin == true -> "charging"
+                cableBin == true -> "connected"
+                cableBin == false -> "disconnected"
+                else -> ""
+            }
+        }
         val charging = st == "charging" || (st.contains("charging") && listOf("ready", "not", "conserv", "connect").none { it in st })
         val kw = (nrow("_laadvermogen", "charging_power", "charge_power") ?: row("charging_power", "charge_power"))?.let { r ->
             r[1].toDoubleOrNull()?.let { if (r.getOrNull(2) == "W") it / 1000 else it }
         }
         // Nieuwe integratie: tijdstip "volledig geladen" (ISO-tijd) → minuten vanaf nu
         // Eindtijd: als tijdstip (ISO) of als resterende minuten/uren
-        val leftRow = nrow("tot_volledig_geladen", "_volledig_geladen", "time_to_full", "remaining_charging_time", "remaining_charge_time")
+        val leftRow = nrow("tot_volledig_geladen", "_volledig_geladen", "resterende_laadtijd", "time_to_full", "remaining_charging_time", "remaining_charge_time")
         val leftNew = leftRow?.let { r ->
             runCatching { java.time.OffsetDateTime.parse(r[1]).toInstant().toEpochMilli() }.getOrNull()
                 ?.let { ((it - System.currentTimeMillis()) / 60_000).toInt() }
@@ -3630,12 +3642,12 @@ class MainActivity : Activity() {
             r[1].toDoubleOrNull()?.let { v -> when (r.getOrNull(2)) { "h" -> (v * 60).toInt(); "s" -> (v / 60).toInt(); else -> v.toInt() } }
         }
         val type = (nrow("_laadtype", "charge_type", "charging_type") ?: row("charge_type", "charging_type"))?.getOrNull(1)?.uppercase(NL)?.takeIf { it == "AC" || it == "DC" }
-        val battery = (nrow("laadtoestand_batterij", "battery_percentage", "state_of_charge", "battery_level", "_soc") ?: row("battery_percentage"))?.getOrNull(1)?.toDoubleOrNull()
-        val rangeKm = (nrow("elektrisch_bereik", "electric_range", "_range") ?: row("_range"))?.getOrNull(1)?.toDoubleOrNull()
+        val battery = (nrow("laadtoestand_batterij", "_batterijniveau", "battery_percentage", "state_of_charge", "battery_level", "_soc") ?: row("battery_percentage"))?.getOrNull(1)?.toDoubleOrNull()
+        val rangeKm = (nrow("elektrisch_bereik", "actieradius_batterij", "electric_range", "_range") ?: row("_range"))?.getOrNull(1)?.toDoubleOrNull()
         // Stekker in de auto (los van welke laadpaal): binaire sensor, anders afgeleid van de laadstatus
         val plugRow = (nRows + rows).firstOrNull { r -> r[0].startsWith("binary_sensor.") &&
             listOf("charger_connected", "plugged", "cable_connected", "charging_cable", "plug_connected", "laadkabel", "stekker").any { it in r[0] } }
-        val plugged = plugRow?.getOrNull(1)?.let { it == "on" }
+        val plugged = cableBin ?: plugRow?.getOrNull(1)?.let { it == "on" }
             ?: when {
                 st.isEmpty() || st == "unknown" || st == "unavailable" -> null
                 "connect_cable" in st || "disconnected" in st -> false
@@ -4345,7 +4357,10 @@ class MainActivity : Activity() {
                 val active = auto?.optString("state") == "on"
                 carArmed = active
                 // Automatisering bevat nog MySkoda-acties (wekken/laden) die niet meer bestaan: opnieuw schrijven
-                if (carSkoda.first == null && carSkoda.second == null && cfg?.toString()?.contains("skoda_elroq") == true) carNeedsRewrite = true
+                // Automatisering gebruikt een andere (of verdwenen) Škoda-schakelaar dan de huidige integratie: opnieuw schrijven
+                val cfgS = cfg?.toString().orEmpty()
+                if (cfg != null && ((carSkoda.first == null && carSkoda.second == null && "skoda_elroq" in cfgS) ||
+                        (carSkoda.first != null && carSkoda.first!! !in cfgS))) carNeedsRewrite = true
                 if (carNeedsRewrite) {
                     carNeedsRewrite = false
                     // Automatisering opnieuw schrijven met de juiste laadschakelaar (of uitzetten)
