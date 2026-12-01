@@ -34,6 +34,7 @@ object SettingsBackup {
     fun export(prefs: SharedPreferences, pin: String): String {
         val data = JSONObject()
         for ((k, v) in prefs.all) {
+            if (deviceOnly(k)) continue
             val e = when (v) {
                 is String -> JSONObject().put("t", "s").put("v", v)
                 is Int -> JSONObject().put("t", "i").put("v", v)
@@ -61,7 +62,9 @@ object SettingsBackup {
     fun isCode(t: String) = t.trim().let { it.startsWith(QR_PREFIX) || it.startsWith(QR_PREFIX_OPEN) }
     fun needsPin(t: String) = t.trim().startsWith(QR_PREFIX)
     /** Tijdelijke/toestelgebonden gegevens die niet mee hoeven naar een ander toestel. */
-    private fun skipForQr(k: String) = k == "tab" || k == "ma_started" || k.startsWith("arr_season_")
+    private fun skipForQr(k: String) = k == "tab" || k == "ma_started" || k.startsWith("arr_season_") || deviceOnly(k)
+    /** Instellingen die bij dit ene toestel horen (kioskmodus): nooit meenemen naar of overnemen van een ander toestel. */
+    fun deviceOnly(k: String) = k.startsWith("kiosk")
 
     fun exportQr(prefs: SharedPreferences, pin: String? = null): String {
         val data = JSONObject()
@@ -101,6 +104,7 @@ object SettingsBackup {
         val ed = prefs.edit()
         var n = 0
         for (k in data.keys()) {
+            if (deviceOnly(k)) continue
             val e = data.getJSONArray(k)
             when (e.getString(0)) {
                 "s" -> ed.putString(k, e.getString(1))
@@ -130,6 +134,7 @@ object SettingsBackup {
         val ed = prefs.edit()
         var n = 0
         for (k in data.keys()) {
+            if (deviceOnly(k)) continue
             val e = data.getJSONObject(k)
             when (e.optString("t")) {
                 "s" -> ed.putString(k, e.getString("v"))
