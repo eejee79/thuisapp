@@ -929,6 +929,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         applyKioskWindow()
+        updateKioskMotion(true)
         handler.removeCallbacks(kioskTick); handler.post(kioskTick)
         handler.post(poller)
         handler.post(updatePoller)
@@ -1167,6 +1168,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(kioskTick)
+        updateKioskMotion(false)
         handler.removeCallbacks(poller)
         handler.removeCallbacks(updatePoller)
         handler.removeCallbacks(receiverPoller)
@@ -1190,7 +1192,34 @@ class MainActivity : Activity() {
 
     // ================= Kioskmodus (vast toestel aan de muur) =================
     private fun kioskOn() = prefs().getBoolean("kiosk", false)
-    private fun kioskDim() = prefs().getBoolean("kiosk_dim", true)
+    /** Dimmen: 0 = uit, 1 = alleen 's nachts (23–7 u), 2 = altijd na 1 minuut zonder aanraking. */
+    private fun kioskDimMode() = prefs().getInt("kiosk_dim_mode", if (prefs().getBoolean("kiosk_dim", true)) 1 else 0)
+    /** Oplichten als de telefoon bewogen wordt (bewegingssensor). */
+    private fun kioskMotion() = prefs().getBoolean("kiosk_motion", true)
+    private var kioskAccel: android.hardware.SensorEventListener? = null
+
+    /** Bewegingssensor aan zolang de kioskmodus aan staat (en de optie gekozen is). */
+    private fun updateKioskMotion(active: Boolean) {
+        val sm = getSystemService(Context.SENSOR_SERVICE) as android.hardware.SensorManager
+        kioskAccel?.let { sm.unregisterListener(it) }; kioskAccel = null
+        if (!active || !kioskOn() || !kioskMotion() || kioskDimMode() == 0) return
+        val acc = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) ?: return
+        var base = -1f
+        kioskAccel = object : android.hardware.SensorEventListener {
+            override fun onSensorChanged(e: android.hardware.SensorEvent) {
+                val mag = kotlin.math.sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2])
+                if (base < 0) { base = mag; return }
+                // Rust = alleen zwaartekracht; een duidelijke afwijking = de telefoon wordt bewogen of aangetikt
+                if (kotlin.math.abs(mag - base) > 0.7f) {
+                    kioskLastTouch = System.currentTimeMillis()
+                    if (kioskDimmed) runOnUiThread { setKioskBrightness(false) }
+                }
+                base = base * 0.9f + mag * 0.1f
+            }
+            override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
+        }
+        sm.registerListener(kioskAccel, acc, android.hardware.SensorManager.SENSOR_DELAY_UI)
+    }
     @Volatile private var kioskLastTouch = System.currentTimeMillis()
     private var kioskDimmed = false
 
@@ -1228,7 +1257,7 @@ class MainActivity : Activity() {
         else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    /** Elke 15 s: scherm-aan bijwerken (lader erin/eruit) en 's nachts dimmen als niemand het scherm aanraakt. */
+    /** Elke 5 s: scherm-aan bijwerken (lader erin/eruit) en dimmen na 1 minuut zonder aanraking of beweging. */
     private val kioskTick: Runnable = object : Runnable {
         override fun run() {
             if (!kioskOn()) { if (kioskDimmed) setKioskBrightness(false); return }
@@ -1236,8 +1265,9 @@ class MainActivity : Activity() {
             val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
             val night = h >= 23 || h < 7
             val idle = System.currentTimeMillis() - kioskLastTouch > 60_000
-            setKioskBrightness(kioskDim() && night && idle)
-            handler.postDelayed(this, 15_000)
+            val mode = kioskDimMode()
+            setKioskBrightness(idle && (mode == 2 || (mode == 1 && night)))
+            handler.postDelayed(this, 5_000)
         }
     }
 
@@ -1245,7 +1275,7 @@ class MainActivity : Activity() {
         if (dim == kioskDimmed) return
         kioskDimmed = dim
         window.attributes = window.attributes.apply {
-            screenBrightness = if (dim) 0.02f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            screenBrightness = if (dim) 0.03f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         }
     }
 
@@ -1262,20 +1292,33 @@ class MainActivity : Activity() {
                 "• Thuisbasis wordt het startscherm: de thuisknop brengt je terug, en na een herstart start hij vanzelf\n" +
                 "• Statusbalk weg; de navigatieknoppen (ook Terug) blijven\n" +
                 "• Scherm blijft aan zolang het toestel laadt\n" +
-                "• Terug op het hoofdscherm sluit de app niet"
+                "• Terug op het hoofdscherm sluit de app niet\n" +
+                "• Na 1 minuut zonder aanraking flink gedimd; aanraken of de telefoon bewegen maakt hem weer helder"
             textSize = 13f; setTextColor(0xFFB0B0B0.toInt())
         })
-        val dim = android.widget.CheckBox(this).apply {
-            text = "'s Nachts (23–7 u) dimmen als niemand het scherm aanraakt"
-            isChecked = kioskDim(); setTextColor(Color.WHITE); setPadding(0, dp(10), 0, 0)
+        box.addView(TextView(this).apply {
+            text = "Dimmen na 1 minuut zonder aanraking"; textSize = 14f; setTextColor(Color.WHITE); setPadding(0, dp(14), 0, 0)
+        })
+        val dimGroup = android.widget.RadioGroup(this)
+        listOf("Niet dimmen", "Alleen 's nachts (23–7 u)", "Altijd").forEachIndexed { i, t ->
+            dimGroup.addView(android.widget.RadioButton(this).apply { id = 100 + i; text = t; setTextColor(0xFFDDDDDD.toInt()) })
         }
-        box.addView(dim)
+        dimGroup.check(100 + kioskDimMode())
+        box.addView(dimGroup)
+        val motion = android.widget.CheckBox(this).apply {
+            text = "Oplichten als de telefoon bewogen of aangetikt wordt"
+            isChecked = kioskMotion(); setTextColor(Color.WHITE); setPadding(0, dp(6), 0, 0)
+        }
+        box.addView(motion)
         val on = kioskOn()
         AlertDialog.Builder(this).setTitle("Kioskmodus · ${if (on) "aan" else "uit"}").setView(box)
             .setPositiveButton(if (on) "Instellingen opslaan" else "Aanzetten") { _, _ ->
-                prefs().edit().putBoolean("kiosk", true).putBoolean("kiosk_dim", dim.isChecked).apply()
+                prefs().edit().putBoolean("kiosk", true)
+                    .putInt("kiosk_dim_mode", (dimGroup.checkedRadioButtonId - 100).coerceIn(0, 2))
+                    .putBoolean("kiosk_motion", motion.isChecked).apply()
                 setKioskHome(true)
                 applyKioskWindow()
+                updateKioskMotion(true)
                 handler.removeCallbacks(kioskTick); handler.post(kioskTick)
                 if (!on) AlertDialog.Builder(this).setTitle("Nog één stap")
                     .setMessage("Kies in het volgende scherm Thuisbasis als startscherm (standaard-app voor ‘Startscherm’).")
@@ -1289,6 +1332,7 @@ class MainActivity : Activity() {
                 prefs().edit().putBoolean("kiosk", false).apply()
                 setKioskHome(false)
                 setKioskBrightness(false)
+                updateKioskMotion(false)
                 applyKioskWindow()
                 Toast.makeText(this, "Kioskmodus uit. Kies eventueel je gewone startscherm weer.", Toast.LENGTH_LONG).show()
                 runCatching { startActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS)) }
