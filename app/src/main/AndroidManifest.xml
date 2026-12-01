@@ -38,6 +38,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Kioskmodus: Thuisbasis als startscherm (alleen aan als de gebruiker dat in ⚙ kiest) -->
+        <activity-alias
+            android:name=".KioskHome"
+            android:targetActivity=".MainActivity"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
         <!-- Achtergrondcontrole op nieuwe versies -->
         <service
             android:name=".UpdateCheckJob"

@@ -878,6 +878,7 @@ class MainActivity : Activity() {
             row("⇪   Instellingen exporteren") { exportSettings() }
             row("⇩   Instellingen importeren") { importSettings() }
             row("⇄   Overzetten naar ander toestel") { qrTransfer() }
+            row("🖥   Kioskmodus (vast toestel)") { showKioskSettings() }
         }
         findViewById<Button>(R.id.updateSaveButton).setOnClickListener { saveUpdateSettings() }
         findViewById<Button>(R.id.checkUpdateButton).setOnClickListener {
@@ -927,6 +928,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        applyKioskWindow()
+        handler.removeCallbacks(kioskTick); handler.post(kioskTick)
         handler.post(poller)
         handler.post(updatePoller)
         handler.post(receiverPoller)
@@ -1163,6 +1166,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        handler.removeCallbacks(kioskTick)
         handler.removeCallbacks(poller)
         handler.removeCallbacks(updatePoller)
         handler.removeCallbacks(receiverPoller)
@@ -1176,10 +1180,120 @@ class MainActivity : Activity() {
                 PAGE_HA, PAGE_PVE, PAGE_FRITZ, PAGE_SPOTIFY, PAGE_MUSIC, PAGE_KODI, PAGE_TMDB -> showSettingsPage(PAGE_API)
                 else -> showSettingsPage(PAGE_MENU)
             }
+        } else if (kioskOn()) {
+            // Kioskmodus: op het hoofdscherm doet Terug niets (vensters en menu's sluiten wel gewoon)
         } else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
+    }
+
+    // ================= Kioskmodus (vast toestel aan de muur) =================
+    private fun kioskOn() = prefs().getBoolean("kiosk", false)
+    private fun kioskDim() = prefs().getBoolean("kiosk_dim", true)
+    @Volatile private var kioskLastTouch = System.currentTimeMillis()
+    private var kioskDimmed = false
+
+    /** Thuisbasis wel/niet als startscherm aanbieden (thuisknop → Thuisbasis, en starten na een herstart). */
+    private fun setKioskHome(on: Boolean) {
+        packageManager.setComponentEnabledSetting(
+            android.content.ComponentName(this, "$packageName.KioskHome"),
+            if (on) android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            else android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            android.content.pm.PackageManager.DONT_KILL_APP,
+        )
+    }
+
+    private fun isCharging(): Boolean {
+        val i = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return (i?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    }
+
+    /** Statusbalk weg (navigatieknoppen blijven), scherm aan tijdens laden. */
+    private fun applyKioskWindow() {
+        val on = kioskOn()
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let { c ->
+                if (on) {
+                    c.hide(android.view.WindowInsets.Type.statusBars())
+                    c.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else c.show(android.view.WindowInsets.Type.statusBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (on) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
+        if (on && isCharging()) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    /** Elke 15 s: scherm-aan bijwerken (lader erin/eruit) en 's nachts dimmen als niemand het scherm aanraakt. */
+    private val kioskTick: Runnable = object : Runnable {
+        override fun run() {
+            if (!kioskOn()) { if (kioskDimmed) setKioskBrightness(false); return }
+            applyKioskWindow()
+            val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            val night = h >= 23 || h < 7
+            val idle = System.currentTimeMillis() - kioskLastTouch > 60_000
+            setKioskBrightness(kioskDim() && night && idle)
+            handler.postDelayed(this, 15_000)
+        }
+    }
+
+    private fun setKioskBrightness(dim: Boolean) {
+        if (dim == kioskDimmed) return
+        kioskDimmed = dim
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (dim) 0.02f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        kioskLastTouch = System.currentTimeMillis()
+        if (kioskDimmed) setKioskBrightness(false)
+    }
+
+    private fun showKioskSettings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        box.addView(TextView(this).apply {
+            text = "Voor een toestel dat vast aan de muur of op de kast staat:\n" +
+                "• Thuisbasis wordt het startscherm: de thuisknop brengt je terug, en na een herstart start hij vanzelf\n" +
+                "• Statusbalk weg; de navigatieknoppen (ook Terug) blijven\n" +
+                "• Scherm blijft aan zolang het toestel laadt\n" +
+                "• Terug op het hoofdscherm sluit de app niet"
+            textSize = 13f; setTextColor(0xFFB0B0B0.toInt())
+        })
+        val dim = android.widget.CheckBox(this).apply {
+            text = "'s Nachts (23–7 u) dimmen als niemand het scherm aanraakt"
+            isChecked = kioskDim(); setTextColor(Color.WHITE); setPadding(0, dp(10), 0, 0)
+        }
+        box.addView(dim)
+        val on = kioskOn()
+        AlertDialog.Builder(this).setTitle("Kioskmodus · ${if (on) "aan" else "uit"}").setView(box)
+            .setPositiveButton(if (on) "Instellingen opslaan" else "Aanzetten") { _, _ ->
+                prefs().edit().putBoolean("kiosk", true).putBoolean("kiosk_dim", dim.isChecked).apply()
+                setKioskHome(true)
+                applyKioskWindow()
+                handler.removeCallbacks(kioskTick); handler.post(kioskTick)
+                if (!on) AlertDialog.Builder(this).setTitle("Nog één stap")
+                    .setMessage("Kies in het volgende scherm Thuisbasis als startscherm (standaard-app voor ‘Startscherm’).")
+                    .setPositiveButton("Verder") { _, _ ->
+                        runCatching { startActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS)) }
+                            .onFailure { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                    }.show()
+            }
+            .setNegativeButton(if (on) "Uitzetten" else "Annuleren") { _, _ ->
+                if (!on) return@setNegativeButton
+                prefs().edit().putBoolean("kiosk", false).apply()
+                setKioskHome(false)
+                setKioskBrightness(false)
+                applyKioskWindow()
+                Toast.makeText(this, "Kioskmodus uit. Kies eventueel je gewone startscherm weer.", Toast.LENGTH_LONG).show()
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS)) }
+            }
+            .show()
     }
 
     // ================= Tabbladen =================
