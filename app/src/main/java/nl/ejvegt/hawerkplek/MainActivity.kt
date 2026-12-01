@@ -1271,12 +1271,34 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Hoe donker: 0 = donker, 1 = zeer donker, 2 = bijna zwart (zwarte laag over het beeld). */
+    private fun kioskDarkness() = prefs().getInt("kiosk_darkness", 1)
+    private var kioskOverlay: View? = null
+
     private fun setKioskBrightness(dim: Boolean) {
         if (dim == kioskDimmed) return
         kioskDimmed = dim
         window.attributes = window.attributes.apply {
-            screenBrightness = if (dim) 0.03f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            // 0 = laagste stand die het scherm aankan
+            screenBrightness = if (dim) 0f else android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         }
+        val decor = window.decorView as ViewGroup
+        if (dim) {
+            val alpha = when (kioskDarkness()) { 0 -> 0.45f; 2 -> 0.93f; else -> 0.78f }
+            val o = kioskOverlay ?: View(this).apply {
+                setBackgroundColor(Color.BLACK)
+                isClickable = true
+                // Eerste aanraking maakt alleen helder; drukt niet per ongeluk op een knop eronder
+                setOnTouchListener { _, ev ->
+                    if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                        kioskLastTouch = System.currentTimeMillis(); setKioskBrightness(false)
+                    }
+                    true
+                }
+            }.also { kioskOverlay = it }
+            o.alpha = alpha
+            if (o.parent == null) decor.addView(o, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        } else kioskOverlay?.let { decor.removeView(it) }
     }
 
     override fun onUserInteraction() {
@@ -1305,6 +1327,15 @@ class MainActivity : Activity() {
         }
         dimGroup.check(100 + kioskDimMode())
         box.addView(dimGroup)
+        box.addView(TextView(this).apply {
+            text = "Hoe donker"; textSize = 14f; setTextColor(Color.WHITE); setPadding(0, dp(10), 0, 0)
+        })
+        val darkGroup = android.widget.RadioGroup(this).apply { orientation = android.widget.RadioGroup.HORIZONTAL }
+        listOf("Donker", "Zeer donker", "Bijna zwart").forEachIndexed { i, t ->
+            darkGroup.addView(android.widget.RadioButton(this).apply { id = 200 + i; text = t; setTextColor(0xFFDDDDDD.toInt()) })
+        }
+        darkGroup.check(200 + kioskDarkness())
+        box.addView(darkGroup)
         val motion = android.widget.CheckBox(this).apply {
             text = "Oplichten als de telefoon bewogen of aangetikt wordt"
             isChecked = kioskMotion(); setTextColor(Color.WHITE); setPadding(0, dp(6), 0, 0)
@@ -1315,7 +1346,8 @@ class MainActivity : Activity() {
             .setPositiveButton(if (on) "Instellingen opslaan" else "Aanzetten") { _, _ ->
                 prefs().edit().putBoolean("kiosk", true)
                     .putInt("kiosk_dim_mode", (dimGroup.checkedRadioButtonId - 100).coerceIn(0, 2))
-                    .putBoolean("kiosk_motion", motion.isChecked).apply()
+                    .putBoolean("kiosk_motion", motion.isChecked)
+                    .putInt("kiosk_darkness", (darkGroup.checkedRadioButtonId - 200).coerceIn(0, 2)).apply()
                 setKioskHome(true)
                 applyKioskWindow()
                 updateKioskMotion(true)
