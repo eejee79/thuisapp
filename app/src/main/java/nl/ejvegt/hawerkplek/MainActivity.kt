@@ -6221,10 +6221,32 @@ class MainActivity : Activity() {
         box.addView(TextView(this).apply {
             text = "Radio"; textSize = 20f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); setPadding(dp(4), dp(4), 0, dp(10))
         })
-        HEOS_STATIONS.forEachIndexed { i, (n, _) ->
-            box.addView(sheetRow(n) { pickRadioRoom(i) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-            })
+        // Zenders uit de bibliotheek van Music Assistant: zet je daar een zender bij, dan staat hij hier ook
+        val stations = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(stations)
+        fun showStations(list: List<Pair<String, SpotifyApi.Item?>>, note: String?) {
+            stations.removeAllViews()
+            list.forEach { (n, item) ->
+                stations.addView(sheetRow(n) { pickRadioRoom(n, item) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                })
+            }
+            note?.let { stations.addView(TextView(this).apply { text = it; textSize = 12f; setTextColor(0xFF8A8A8A.toInt()); setPadding(dp(4), dp(2), 0, dp(6)) }) }
+        }
+        maRadioCache?.let { c -> showStations(c.map { it.name to it }, null) }
+            ?: stations.addView(TextView(this).apply { text = "Zenders laden uit Music Assistant…"; textSize = 13f; setTextColor(0xFF8A8A8A.toInt()); setPadding(dp(4), dp(4), 0, dp(8)) })
+        thread {
+            val r = runCatching {
+                maList(maCall("get_library", JSONObject().put("media_type", "radio").put("order_by", "name").put("limit", 200)), "items")
+            }
+            runOnUiThread {
+                if (!dialog.isShowing) return@runOnUiThread
+                val items = r.getOrNull().orEmpty()
+                if (items.isNotEmpty()) { maRadioCache = items; showStations(items.map { it.name to it }, null) }
+                else if (maRadioCache == null) showStations(HEOS_STATIONS.map { it.first to null },
+                    if (r.isFailure) "Music Assistant niet bereikbaar: HEOS-favorieten getoond."
+                    else "Nog geen zenders in de bibliotheek van Music Assistant: HEOS-favorieten getoond.")
+            }
         }
         val bars = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
         box.addView(bars)
@@ -6293,17 +6315,26 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun pickRadioRoom(which: Int) {
+    /** Zenders uit de bibliotheek van Music Assistant (onthouden zodat de lijst direct verschijnt). */
+    @Volatile private var maRadioCache: List<SpotifyApi.Item>? = null
+
+    /** De Denon als speler in Music Assistant (via HEOS/DLNA/AirPlay), of null. */
+    private fun maDenonPlayer(): Pair<String, String>? = maPlayers().firstOrNull { (_, n) ->
+        n.lowercase(NL).let { ("denon" in it || "x3800" in it || "avc" in it || "woonkamer" in it) && !isUpstairs(n) }
+    }
+
+    private fun pickRadioRoom(name: String, item: SpotifyApi.Item?) {
+        val match = HEOS_STATIONS.firstOrNull { it.first.equals(name, true) }?.second ?: name
         run {
             run {
-                val (name, match) = HEOS_STATIONS[which]
                 mediaStatus.text = "Spelers zoeken…"
                 thread {
-                    // Woonkamer via HEOS + alleen boven (AUX-2) en Kamer Denise uit Music Assistant
+                    // Alle kamers via Music Assistant (woonkamer = de Denon); lukt dat niet, woonkamer via HEOS-favorieten
+                    val denon = maDenonPlayer()
                     val others = upstairsPlayers() + maPlayers().filter { (_, n) -> "denise" in n.lowercase(NL) }
                     runOnUiThread {
                         mediaStatus.text = ""
-                        val rooms = listOf("WOONKAMER" to "Woonkamer (Denon)") + others
+                        val rooms = listOf((denon?.first ?: "WOONKAMER") to "Woonkamer (Denon)") + others
                         val last = rooms.indexOfFirst { it.first == prefs().getString("radio_room_id", "WOONKAMER") }.coerceAtLeast(0)
                         AlertDialog.Builder(this)
                             .setTitle("$name afspelen op")
@@ -6311,7 +6342,10 @@ class MainActivity : Activity() {
                                 d.dismiss()
                                 val (id, room) = rooms[i]
                                 prefs().edit().putString("radio_room_id", id).apply()
-                                if (id != "WOONKAMER") playRadioOnMa(name, id, room) else {
+                                if (id != "WOONKAMER") {
+                                    if (item != null) playOnMa(item, id, room) else playRadioOnMa(name, id, room)
+                                    if (id == denon?.first) zoneUp = false
+                                } else {
                                     zoneUp = false
                                     mediaStatus.text = "$name: receiver aanzetten…"
                                     thread {
