@@ -6251,7 +6251,7 @@ class MainActivity : Activity() {
         val bars = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
         box.addView(bars)
         // Kamers: woonkamer (HEOS) + boven (AUX-2) en Kamer Denise uit Music Assistant
-        fun rooms(): List<Pair<String, String>> = listOf(heosEntity() to "Woonkamer") + upstairsPlayers() +
+        fun rooms(): List<Pair<String, String>> = listOf(woonkamerEntity() to "Woonkamer") + upstairsPlayers() +
             maPlayers().filter { (_, n) -> "denise" in n.lowercase(NL) }
         fun barBtn(label: String, desc: String, white: Boolean, onTap: () -> Unit) = TextView(this).apply {
             text = label; textSize = if (white) 15f else 14f; gravity = Gravity.CENTER; contentDescription = desc
@@ -6313,6 +6313,22 @@ class MainActivity : Activity() {
         }
         dialog.setOnShowListener { handler.post(tick) }
         dialog.show()
+    }
+
+    /**
+     * Welke speler toont wat er in de woonkamer speelt: de Denon in Music Assistant als die speelt (HEOS zelf
+     * zegt dan alleen "URL Stream"), anders de HEOS-speler.
+     */
+    private fun woonkamerEntity(): String {
+        val ma = runCatching { maDenonPlayer()?.first }.getOrNull()
+        if (ma != null && stateOf(ma)?.optString("state") in listOf("playing", "paused", "buffering")) return ma
+        return heosEntity()
+    }
+
+    /** Naam van de zender die Music Assistant speelt (uit de bibliotheek), aan de hand van de media-ID. */
+    private fun maRadioName(st: JSONObject?): String? {
+        val id = attr(st, "media_content_id") ?: return null
+        return maRadioCache?.firstOrNull { it.uri == id }?.name
     }
 
     /** Zenders uit de bibliotheek van Music Assistant (onthouden zodat de lijst direct verschijnt). */
@@ -12843,14 +12859,17 @@ class MainActivity : Activity() {
                     entity = null, playing = isPlaying(p), tv = true, remote = TVPLUS_REMOTE,
                 )
             }
-            "HEOS Music" -> {
-                val heos = heosEntity()
-                val h = stateOf(heos)
+            "HEOS Music", "NET", "Online Music" -> {
+                // Speelt Music Assistant op de Denon, dan geeft HEOS alleen "URL Stream": gebruik dan de speler van Music Assistant
+                val e = woonkamerEntity()
+                val h = stateOf(e)
+                val viaMa = e != heosEntity()
                 NowInfo(
-                    title = attr(h, "media_station", "media_album_name") ?: "HEOS",
-                    sub = joinNonEmpty(attr(h, "media_artist"), attr(h, "media_title")).ifEmpty { "HEOS" },
+                    title = if (viaMa) attr(h, "media_album_name", "media_station") ?: maRadioName(h) ?: "Music Assistant"
+                            else attr(h, "media_station", "media_album_name") ?: "HEOS",
+                    sub = joinNonEmpty(attr(h, "media_artist"), attr(h, "media_title")).ifEmpty { if (viaMa) "via de Denon" else "HEOS" },
                     icon = R.drawable.logo_heos, iconBg = 0xFF000000.toInt(),
-                    entity = heos, playing = isPlaying(h),
+                    entity = e, playing = isPlaying(h),
                 )
             }
             "AUX1" -> {
