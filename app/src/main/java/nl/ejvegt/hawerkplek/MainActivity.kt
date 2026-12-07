@@ -5294,6 +5294,8 @@ class MainActivity : Activity() {
     private fun playHeosRadio(match: String = HEOS_RADIO, label: String = "JOE", status: TextView = dashStatus) {
         runOnUiThread { status.text = "$label starten…" }
         val switched = receiverJustSwitched
+        val prepMs = receiverPrepMs; receiverPrepMs = 0
+        val tStart = System.currentTimeMillis()
         thread {
             // Receiver net aangezet/omgeschakeld: HEOS laten bijkomen. Stond hij al goed, dan meteen door.
             Thread.sleep(if (switched) 4_000 else 300)
@@ -5315,6 +5317,7 @@ class MainActivity : Activity() {
                 }
                 return n
             }
+            val tList0 = System.currentTimeMillis()
             var names = favsWait(8_000)
             var fav = names.firstOrNull { it.contains(match, ignoreCase = true) }
             if (fav == null) {
@@ -5343,9 +5346,14 @@ class MainActivity : Activity() {
                 }
                 return@thread
             }
+            val tList = System.currentTimeMillis() - tList0
+            var tCmd = 0L
+            val tPlay0 = System.currentTimeMillis()
             var ok = false
             for (attempt in 0 until 2) {
+                val c0 = System.currentTimeMillis()
                 quietService("media_player/select_source", JSONObject().put("entity_id", heos).put("source", fav))
+                tCmd += System.currentTimeMillis() - c0
                 // Elke seconde kijken (max 10 s) i.p.v. vast wachten; niet te snel opnieuw starten (dat begint de stream opnieuw)
                 val t0 = System.currentTimeMillis()
                 while (System.currentTimeMillis() - t0 < 10_000) {
@@ -5359,8 +5367,13 @@ class MainActivity : Activity() {
                 }
                 if (ok) break
             }
+            fun sec(ms: Long) = String.format(java.util.Locale.ROOT, "%.1f", ms / 1000.0)
+            val total = System.currentTimeMillis() - tStart + prepMs
+            // Waar ging de tijd heen (tijdelijk, om traagheid op te sporen)
+            val timing = "${sec(total)} s · receiver ${sec(prepMs)} · wachten ${if (switched) "4.0" else "0.3"} · lijst ${sec(tList)} · " +
+                "opdracht ${sec(tCmd)} · tot spelen ${sec(System.currentTimeMillis() - tPlay0 - tCmd)}"
             runOnUiThread {
-                status.text = if (ok) "$fav wordt afgespeeld" else "$label kon niet worden gestart (HEOS speelt iets anders)"
+                status.text = (if (ok) "$fav wordt afgespeeld" else "$label kon niet worden gestart (HEOS speelt iets anders)") + "\n⏱ $timing"
             }
         }
     }
@@ -10782,7 +10795,13 @@ class MainActivity : Activity() {
     /** Receiver aan en op de juiste bron. */
     /** Receiver aan en op [source]. Geeft true als er iets omgeschakeld moest worden (dan even laten bijkomen). */
     private var receiverJustSwitched = false
+    /** Hoe lang het klaarzetten van de receiver duurde (ms), voor de tijdsmelding bij de radio. */
+    private var receiverPrepMs = 0L
     private fun prepareReceiver(source: String) {
+        val t0 = System.currentTimeMillis()
+        try { prepareReceiverInner(source) } finally { receiverPrepMs = System.currentTimeMillis() - t0 }
+    }
+    private fun prepareReceiverInner(source: String) {
         zoneUp = false   // iets beneden gestart: balk toont weer de woonkamer
         receiverJustSwitched = false
         val rec = stateOf(DASH_RECEIVER)
