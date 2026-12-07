@@ -5367,13 +5367,8 @@ class MainActivity : Activity() {
                 }
                 if (ok) break
             }
-            fun sec(ms: Long) = String.format(java.util.Locale.ROOT, "%.1f", ms / 1000.0)
-            val total = System.currentTimeMillis() - tStart + prepMs
-            // Waar ging de tijd heen (tijdelijk, om traagheid op te sporen)
-            val timing = "${sec(total)} s · receiver ${sec(prepMs)} · wachten ${if (switched) "4.0" else "0.3"} · lijst ${sec(tList)} · " +
-                "opdracht ${sec(tCmd)} · tot spelen ${sec(System.currentTimeMillis() - tPlay0 - tCmd)}"
             runOnUiThread {
-                status.text = (if (ok) "$fav wordt afgespeeld" else "$label kon niet worden gestart (HEOS speelt iets anders)") + "\n⏱ $timing"
+                status.text = if (ok) "$fav wordt afgespeeld" else "$label kon niet worden gestart (HEOS speelt iets anders)"
             }
         }
     }
