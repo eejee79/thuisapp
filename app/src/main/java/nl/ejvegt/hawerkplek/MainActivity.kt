@@ -10801,6 +10801,14 @@ class MainActivity : Activity() {
         val t0 = System.currentTimeMillis()
         try { prepareReceiverInner(source) } finally { receiverPrepMs = System.currentTimeMillis() - t0 }
     }
+    /** De Denon meldt "HEOS Music" na het omschakelen vaak als "NET" (of "Online Music"): dat is dezelfde bron. */
+    private fun sameReceiverSource(current: String?, wanted: String): Boolean {
+        if (current == null) return false
+        if (current.equals(wanted, ignoreCase = true)) return true
+        val heos = listOf("heos music", "heos", "net", "online music", "network")
+        return wanted.lowercase(NL) in heos && current.lowercase(NL) in heos
+    }
+
     private fun prepareReceiverInner(source: String) {
         zoneUp = false   // iets beneden gestart: balk toont weer de woonkamer
         receiverJustSwitched = false
@@ -10812,7 +10820,7 @@ class MainActivity : Activity() {
         }
         for (attempt in 0 until 3) {
             val current = stateOf(DASH_RECEIVER)?.optJSONObject("attributes")?.optString("source")
-            if (current == source) break
+            if (sameReceiverSource(current, source)) break
             quietService("media_player/select_source", JSONObject().put("entity_id", DASH_RECEIVER).put("source", source))
             receiverJustSwitched = true
             Thread.sleep(2_000)
