@@ -6279,13 +6279,16 @@ class MainActivity : Activity() {
                     addView(LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        // Bovenste regel: de zender; onderste regel: kamer · artiest – titel
+                        val station = attr(st, "media_station", "media_album_name") ?: maRadioName(st)
+                        val song = listOfNotNull(attr(st, "media_artist"), attr(st, "media_title")).joinToString(" – ").ifEmpty { null }
                         addView(TextView(this@MainActivity).apply {
-                            text = attr(st, "media_station", "media_album_name", "media_title") ?: "Speelt"
+                            text = station ?: attr(st, "media_title") ?: "Speelt"
                             textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
                             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                         })
                         addView(TextView(this@MainActivity).apply {
-                            text = joinNonEmpty(room, if (playing) null else "gepauzeerd", attr(st, "media_artist"))
+                            text = joinNonEmpty(room, if (playing) null else "gepauzeerd", if (station != null) song else attr(st, "media_artist"))
                             textSize = 12f; setTextColor(0xFFC9A98A.toInt())
                             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                         })
