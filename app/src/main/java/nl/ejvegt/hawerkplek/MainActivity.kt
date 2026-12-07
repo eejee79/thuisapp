@@ -5296,8 +5296,10 @@ class MainActivity : Activity() {
         thread {
             Thread.sleep(4_000)  // receiver laten omschakelen en HEOS laten hervatten
             var heosState = ""
+            heosEntityCache = null   // altijd vers opzoeken bij het starten van een zender
+            val heos = heosEntity()
             fun favs(): List<String> {
-                val st = stateOf(DASH_HEOS)
+                val st = stateOf(heos)
                 heosState = st?.optString("state").orEmpty()
                 return st?.optJSONObject("attributes")?.optJSONArray("source_list")
                     ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList()
@@ -5316,7 +5318,7 @@ class MainActivity : Activity() {
             if (fav == null) {
                 // HA kent de favorieten van het moment dat de HEOS-integratie laadde: even herladen en opnieuw kijken
                 runOnUiThread { status.text = "$label niet gevonden, HEOS-favorieten verversen…" }
-                quietService("homeassistant/reload_config_entry", JSONObject().put("entity_id", DASH_HEOS))
+                quietService("homeassistant/reload_config_entry", JSONObject().put("entity_id", heos))
                 Thread.sleep(3_000)
                 names = favsWait(25_000)
                 fav = names.firstOrNull { it.contains(match, ignoreCase = true) }
@@ -5324,16 +5326,16 @@ class MainActivity : Activity() {
             if (fav == null) {
                 // Laatste redmiddel: de favoriet rechtstreeks op naam laten afspelen door HEOS
                 runOnUiThread { status.text = "$label rechtstreeks via HEOS starten…" }
-                quietService("media_player/play_media", JSONObject().put("entity_id", DASH_HEOS)
+                quietService("media_player/play_media", JSONObject().put("entity_id", heos)
                     .put("media_content_type", "favorite").put("media_content_id", match))
                 Thread.sleep(4_000)
-                val a2 = stateOf(DASH_HEOS)?.optJSONObject("attributes")
+                val a2 = stateOf(heos)?.optJSONObject("attributes")
                 val now2 = listOf("source", "media_title", "media_artist", "media_album_name", "media_station")
                     .joinToString(" ") { a2?.optString(it).orEmpty() }
                 runOnUiThread {
                     status.text = when {
                         now2.contains(match, ignoreCase = true) || now2.contains(label, ignoreCase = true) -> "$label wordt afgespeeld"
-                        names.isEmpty() -> "Geen HEOS-favorieten van Home Assistant ontvangen ($DASH_HEOS: ${heosState.ifEmpty { "geen antwoord" }})."
+                        names.isEmpty() -> "Geen HEOS-favorieten van Home Assistant ontvangen ($heos: ${heosState.ifEmpty { "geen antwoord" }})."
                         else -> "$label staat niet tussen de HEOS-favorieten die Home Assistant ziet: " + names.take(12).joinToString(", ")
                     }
                 }
@@ -5341,9 +5343,9 @@ class MainActivity : Activity() {
             }
             var ok = false
             for (attempt in 0 until 3) {
-                quietService("media_player/select_source", JSONObject().put("entity_id", DASH_HEOS).put("source", fav))
+                quietService("media_player/select_source", JSONObject().put("entity_id", heos).put("source", fav))
                 Thread.sleep(3_000)
-                val a = stateOf(DASH_HEOS)?.optJSONObject("attributes")
+                val a = stateOf(heos)?.optJSONObject("attributes")
                 val now = listOf("source", "media_title", "media_artist", "media_album_name", "media_station")
                     .joinToString(" ") { a?.optString(it).orEmpty() }
                 if (now.contains(match, ignoreCase = true)) { ok = true; break }
@@ -6210,7 +6212,7 @@ class MainActivity : Activity() {
         val bars = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
         box.addView(bars)
         // Kamers: woonkamer (HEOS) + boven (AUX-2) en Kamer Denise uit Music Assistant
-        fun rooms(): List<Pair<String, String>> = listOf(DASH_HEOS to "Woonkamer") + upstairsPlayers() +
+        fun rooms(): List<Pair<String, String>> = listOf(heosEntity() to "Woonkamer") + upstairsPlayers() +
             maPlayers().filter { (_, n) -> "denise" in n.lowercase(NL) }
         fun barBtn(label: String, desc: String, white: Boolean, onTap: () -> Unit) = TextView(this).apply {
             text = label; textSize = if (white) 15f else 14f; gravity = Gravity.CENTER; contentDescription = desc
@@ -10725,6 +10727,25 @@ class MainActivity : Activity() {
 
     // ---------- Automatisch: tv en receiver klaarzetten ----------
 
+    /**
+     * De HEOS-speler van de Denon, opgezocht in de HEOS-integratie (de entiteit-ID kan veranderen na opnieuw
+     * instellen). Valt terug op [DASH_HEOS]. Wordt 10 minuten onthouden.
+     */
+    @Volatile private var heosEntityCache: Pair<String, Long>? = null
+    private fun heosEntity(): String {
+        heosEntityCache?.let { (e, t) -> if (System.currentTimeMillis() - t < 600_000) return e }
+        val found = runCatching {
+            haRequest("POST", "/api/template", JSONObject().put("template",
+                "{{ integration_entities('heos') | select('match', 'media_player\\.') | list | join(',') }}").toString())
+                .trim().split(',').map { it.trim() }.filter { it.startsWith("media_player.") }
+        }.getOrDefault(emptyList())
+        // Meerdere HEOS-spelers? Dan die van de Denon, anders de eerste
+        val e = found.firstOrNull { it == DASH_HEOS } ?: found.firstOrNull { "denon" in it || "avc" in it || "avr" in it }
+            ?: found.firstOrNull() ?: DASH_HEOS
+        if (found.isNotEmpty()) heosEntityCache = e to System.currentTimeMillis()
+        return e
+    }
+
     private fun stateOf(entity: String): JSONObject? =
         runCatching { JSONObject(haRequest("GET", "/api/states/$entity", null)) }.getOrNull()
 
@@ -12753,12 +12774,13 @@ class MainActivity : Activity() {
                 )
             }
             "HEOS Music" -> {
-                val h = stateOf(DASH_HEOS)
+                val heos = heosEntity()
+                val h = stateOf(heos)
                 NowInfo(
                     title = attr(h, "media_station", "media_album_name") ?: "HEOS",
                     sub = joinNonEmpty(attr(h, "media_artist"), attr(h, "media_title")).ifEmpty { "HEOS" },
                     icon = R.drawable.logo_heos, iconBg = 0xFF000000.toInt(),
-                    entity = DASH_HEOS, playing = isPlaying(h),
+                    entity = heos, playing = isPlaying(h),
                 )
             }
             "AUX1" -> {
