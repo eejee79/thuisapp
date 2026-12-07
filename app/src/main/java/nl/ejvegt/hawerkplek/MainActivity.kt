@@ -5295,22 +5295,47 @@ class MainActivity : Activity() {
         runOnUiThread { status.text = "$label starten…" }
         thread {
             Thread.sleep(4_000)  // receiver laten omschakelen en HEOS laten hervatten
-            fun favs(): List<String> = stateOf(DASH_HEOS)?.optJSONObject("attributes")?.optJSONArray("source_list")
-                ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList()
-            var names = favs()
+            var heosState = ""
+            fun favs(): List<String> {
+                val st = stateOf(DASH_HEOS)
+                heosState = st?.optString("state").orEmpty()
+                return st?.optJSONObject("attributes")?.optJSONArray("source_list")
+                    ?.let { arr -> (0 until arr.length()).map { arr.optString(it) } } ?: emptyList()
+            }
+            /** Lijst ophalen; is hij (tijdelijk) leeg, bijv. tijdens omschakelen of herladen, dan tot [maxMs] blijven proberen. */
+            fun favsWait(maxMs: Long): List<String> {
+                val t0 = System.currentTimeMillis()
+                var n = favs()
+                while (n.none { it.contains(match, ignoreCase = true) } && System.currentTimeMillis() - t0 < maxMs) {
+                    Thread.sleep(1_500); n = favs()
+                }
+                return n
+            }
+            var names = favsWait(8_000)
             var fav = names.firstOrNull { it.contains(match, ignoreCase = true) }
             if (fav == null) {
                 // HA kent de favorieten van het moment dat de HEOS-integratie laadde: even herladen en opnieuw kijken
                 runOnUiThread { status.text = "$label niet gevonden, HEOS-favorieten verversen…" }
                 quietService("homeassistant/reload_config_entry", JSONObject().put("entity_id", DASH_HEOS))
-                Thread.sleep(8_000)
-                names = favs()
+                Thread.sleep(3_000)
+                names = favsWait(25_000)
                 fav = names.firstOrNull { it.contains(match, ignoreCase = true) }
             }
             if (fav == null) {
+                // Laatste redmiddel: de favoriet rechtstreeks op naam laten afspelen door HEOS
+                runOnUiThread { status.text = "$label rechtstreeks via HEOS starten…" }
+                quietService("media_player/play_media", JSONObject().put("entity_id", DASH_HEOS)
+                    .put("media_content_type", "favorite").put("media_content_id", match))
+                Thread.sleep(4_000)
+                val a2 = stateOf(DASH_HEOS)?.optJSONObject("attributes")
+                val now2 = listOf("source", "media_title", "media_artist", "media_album_name", "media_station")
+                    .joinToString(" ") { a2?.optString(it).orEmpty() }
                 runOnUiThread {
-                    status.text = if (names.isEmpty()) "Geen HEOS-favorieten gevonden op $DASH_HEOS."
-                    else "$label staat niet tussen de HEOS-favorieten die Home Assistant ziet: " + names.take(12).joinToString(", ")
+                    status.text = when {
+                        now2.contains(match, ignoreCase = true) || now2.contains(label, ignoreCase = true) -> "$label wordt afgespeeld"
+                        names.isEmpty() -> "Geen HEOS-favorieten van Home Assistant ontvangen ($DASH_HEOS: ${heosState.ifEmpty { "geen antwoord" }})."
+                        else -> "$label staat niet tussen de HEOS-favorieten die Home Assistant ziet: " + names.take(12).joinToString(", ")
+                    }
                 }
                 return@thread
             }
