@@ -5293,8 +5293,10 @@ class MainActivity : Activity() {
      */
     private fun playHeosRadio(match: String = HEOS_RADIO, label: String = "JOE", status: TextView = dashStatus) {
         runOnUiThread { status.text = "$label starten…" }
+        val switched = receiverJustSwitched
         thread {
-            Thread.sleep(4_000)  // receiver laten omschakelen en HEOS laten hervatten
+            // Receiver net aangezet/omgeschakeld: HEOS laten bijkomen. Stond hij al goed, dan meteen door.
+            Thread.sleep(if (switched) 4_000 else 300)
             var heosState = ""
             heosEntityCache = null   // altijd vers opzoeken bij het starten van een zender
             val heos = heosEntity()
@@ -5342,13 +5344,20 @@ class MainActivity : Activity() {
                 return@thread
             }
             var ok = false
-            for (attempt in 0 until 3) {
+            for (attempt in 0 until 2) {
                 quietService("media_player/select_source", JSONObject().put("entity_id", heos).put("source", fav))
-                Thread.sleep(3_000)
-                val a = stateOf(heos)?.optJSONObject("attributes")
-                val now = listOf("source", "media_title", "media_artist", "media_album_name", "media_station")
-                    .joinToString(" ") { a?.optString(it).orEmpty() }
-                if (now.contains(match, ignoreCase = true)) { ok = true; break }
+                // Elke seconde kijken (max 10 s) i.p.v. vast wachten; niet te snel opnieuw starten (dat begint de stream opnieuw)
+                val t0 = System.currentTimeMillis()
+                while (System.currentTimeMillis() - t0 < 10_000) {
+                    Thread.sleep(1_000)
+                    val st = stateOf(heos)
+                    val a = st?.optJSONObject("attributes")
+                    val now = listOf("source", "media_title", "media_artist", "media_album_name", "media_station")
+                        .joinToString(" ") { a?.optString(it).orEmpty() }
+                    if (now.contains(match, ignoreCase = true) || now.contains(fav, ignoreCase = true) ||
+                        (st?.optString("state") == "playing" && System.currentTimeMillis() - t0 > 3_000)) { ok = true; break }
+                }
+                if (ok) break
             }
             runOnUiThread {
                 status.text = if (ok) "$fav wordt afgespeeld" else "$label kon niet worden gestart (HEOS speelt iets anders)"
@@ -5390,7 +5399,7 @@ class MainActivity : Activity() {
                     "media_player", "select_source",
                     JSONObject().put("entity_id", DASH_RECEIVER).put("source", denonName)
                 )
-                if (denonName == "HEOS Music") playHeosRadio(status = mediaStatus)
+                if (denonName == "HEOS Music") { receiverJustSwitched = true; playHeosRadio(status = mediaStatus) }
             }
             .setNegativeButton("Annuleren", null)
             .show()
@@ -10771,17 +10780,22 @@ class MainActivity : Activity() {
     }
 
     /** Receiver aan en op de juiste bron. */
+    /** Receiver aan en op [source]. Geeft true als er iets omgeschakeld moest worden (dan even laten bijkomen). */
+    private var receiverJustSwitched = false
     private fun prepareReceiver(source: String) {
         zoneUp = false   // iets beneden gestart: balk toont weer de woonkamer
+        receiverJustSwitched = false
         val rec = stateOf(DASH_RECEIVER)
         if (rec?.optString("state") in listOf(null, "off", "standby", "unavailable")) {
             quietService("media_player/turn_on", JSONObject().put("entity_id", DASH_RECEIVER))
+            receiverJustSwitched = true
             Thread.sleep(3_000)
         }
         for (attempt in 0 until 3) {
             val current = stateOf(DASH_RECEIVER)?.optJSONObject("attributes")?.optString("source")
             if (current == source) break
             quietService("media_player/select_source", JSONObject().put("entity_id", DASH_RECEIVER).put("source", source))
+            receiverJustSwitched = true
             Thread.sleep(2_000)
         }
     }
