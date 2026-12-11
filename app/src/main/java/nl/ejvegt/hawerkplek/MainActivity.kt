@@ -112,7 +112,8 @@ class MainActivity : Activity() {
         )
 
         /** Dashboard: entiteiten in Home Assistant. */
-        const val DASH_THERMOSTAT = "climate.tstat_d4b26c_t6_thermostat"
+        /** CV-thermostaat: OpenTherm Master-board (ESPHome), vervangt de Honeywell T6. */
+        const val DASH_THERMOSTAT = "climate.opentherm_woonkamer"
         const val DASH_HEATER = "climate.hombli_smart_convection_heater"
         const val DASH_RECEIVER = "media_player.denon_avc_x3800h"
         /** Dezelfde Denon via de HEOS-integratie: speelt HEOS-favorieten (radio) af. */
@@ -5198,6 +5199,13 @@ class MainActivity : Activity() {
                     id to runCatching { JSONObject(haRequest("GET", "/api/states/$id", null)) }
                 }
                 runCatching { refreshSolar() }
+                // Ketelinfo van het OpenTherm-board in één keer: brander|aanvoer|modulatie|storing|tapwater|waterdruk
+                otInfo = runCatching {
+                    haRequest("POST", "/api/template", JSONObject().put("template",
+                        "{{ states('binary_sensor.opentherm_brander_aan') }}|{{ states('sensor.opentherm_aanvoertemperatuur') }}|" +
+                        "{{ states('sensor.opentherm_modulatie') }}|{{ states('binary_sensor.opentherm_storing') }}|" +
+                        "{{ states('binary_sensor.opentherm_tapwater_actief') }}|{{ states('sensor.opentherm_waterdruk') }}").toString()).trim()
+                }.getOrNull()
                 if (System.currentTimeMillis() - lastBtcFetch > 60_000) {
                     lastBtcFetch = System.currentTimeMillis()
                     runCatching { fetchBtcEur() }.getOrNull()?.let { btcEur = it }
@@ -5223,6 +5231,7 @@ class MainActivity : Activity() {
         updatingDash = true
         try {
             showClimate(DASH_THERMOSTAT, ok[DASH_THERMOSTAT], thermoCard, thermoSlider, thermoSwitch)
+            showBoilerInfo(ok[DASH_THERMOSTAT])
             showClimate(DASH_HEATER, ok[DASH_HEATER], heaterCard, heaterSlider, heaterSwitch)
             showReceiver(ok[DASH_RECEIVER])
             showPower(ok[DASH_POWER])
@@ -5233,6 +5242,34 @@ class MainActivity : Activity() {
         }
         val missing = results.filter { it.second.isFailure }.map { it.first }
         dashStatus.text = if (missing.isEmpty()) haRouteLabel() else "Niet bereikbaar: ${missing.joinToString()}"
+    }
+
+    @Volatile private var otInfo: String? = null
+
+    /** Onder de thermostaat: wat de ketel doet (OpenTherm), bijv. "Verwarmen · 🔥 brander aan · aanvoer 35° · 40%". */
+    private fun showBoilerInfo(o: JSONObject?) {
+        val mode = o?.optString("state") ?: return
+        if (mode == "unavailable") return
+        val action = o.optJSONObject("attributes")?.optString("hvac_action").orEmpty()
+        val p = otInfo?.split('|') ?: emptyList()
+        fun num(i: Int) = p.getOrNull(i)?.toDoubleOrNull()
+        val burner = p.getOrNull(0) == "on"
+        val fault = p.getOrNull(3) == "on"
+        val dhw = p.getOrNull(4) == "on"
+        val base = when {
+            mode == "off" -> "Uit"
+            action == "heating" -> "Verwarmen"
+            action == "idle" -> "Op temperatuur"
+            else -> thermoCard.sub.text.toString()
+        }
+        val parts = mutableListOf(base)
+        if (fault) parts += "⚠ storing ketel"
+        if (dhw) parts += "🚿 warm water"
+        else if (burner) parts += "🔥 brander aan"
+        num(1)?.let { parts += "aanvoer ${Math.round(it)}°" }
+        num(2)?.takeIf { burner && it > 0 }?.let { parts += "${Math.round(it)}%" }
+        num(5)?.takeIf { it > 0.05 }?.let { parts += String.format(java.util.Locale("nl", "NL"), "%.1f bar", it) }
+        thermoCard.sub.text = parts.joinToString(" · ")
     }
 
     private fun showClimate(id: String, o: JSONObject?, card: DashCard, slider: DashSlider, sw: Switch) {
