@@ -3745,8 +3745,100 @@ class MainActivity : Activity() {
         val wake = ids.firstOrNull { it.startsWith("button.") && ("wake" in it || "wakker" in it) }
         // Laadlimiet (number) als de integratie die heeft: officieel vanaf HA 2026.12, onofficieel al eerder
         carLimitEntity = ids.firstOrNull { it.startsWith("number.") && listOf("limit", "limiet", "target_soc", "target_state").any { k -> k in it } }
+        // Airco/voorverwarmen (climate) en de resterende airco-tijd, als de integratie die heeft
+        carClimateEntity = ids.firstOrNull { it.startsWith("climate.") }
+        carAircoLeftEntity = ids.firstOrNull { it.startsWith("sensor.") && ("resterende_tijd_airco" in it || "climatisation_time_left" in it || "air_conditioning_time" in it) }
         return sw to wake
     }
+    @Volatile private var carClimateEntity: String? = null
+    private lateinit var preheatRow: LinearLayout
+    private lateinit var preheatInfo: TextView
+    private lateinit var preheatTemp: TextView
+    private lateinit var preheatBtn: TextView
+    private var preheatOn = false
+    private fun preheatTempPref() = prefs().getFloat("car_preheat_temp", 20f).toDouble()
+
+    private fun buildPreheatRow(): LinearLayout {
+        fun roundBtn(t: String, onTap: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF2A2A2A.toInt()) }
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            isClickable = true; setOnClickListener { onTap() }
+        }
+        preheatTemp = TextView(this).apply {
+            textSize = 15f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        fun setT(v: Double) {
+            val t = v.coerceIn(16.0, 29.5)
+            prefs().edit().putFloat("car_preheat_temp", t.toFloat()).apply()
+            preheatTemp.text = String.format(java.util.Locale("nl", "NL"), "%.1f°", t)
+            // Staat hij al aan: nieuwe temperatuur meteen doorgeven
+            if (preheatOn) carClimateEntity?.let { e ->
+                thread { quietService("climate/set_temperature", JSONObject().put("entity_id", e).put("temperature", t)) }
+            }
+        }
+        preheatBtn = TextView(this).apply {
+            textSize = 14f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(0xFFFF8A50.toInt()) }
+            setTextColor(Color.BLACK)
+            isClickable = true
+            setOnClickListener { togglePreheat() }
+        }
+        preheatInfo = TextView(this).apply { textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(2), 0, 0) }
+        preheatRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+            visibility = View.GONE
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = "🔥  Voorverwarmen"; textSize = 15f; setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(roundBtn("−") { setT(preheatTempPref() - 0.5) })
+                addView(preheatTemp)
+                addView(roundBtn("+") { setT(preheatTempPref() + 0.5) })
+                addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
+                addView(preheatBtn)
+            })
+            addView(preheatInfo)
+        }
+        preheatTemp.text = String.format(java.util.Locale("nl", "NL"), "%.1f°", preheatTempPref())
+        showPreheat(false, null)
+        return preheatRow
+    }
+
+    private fun showPreheat(on: Boolean, minutesLeft: Int?) {
+        preheatOn = on
+        preheatBtn.text = if (on) "■  Stop" else "Start"
+        (preheatBtn.background as GradientDrawable).setColor(if (on) 0xFF3A3A3A.toInt() else 0xFFFF8A50.toInt())
+        preheatBtn.setTextColor(if (on) Color.WHITE else Color.BLACK)
+        preheatInfo.text = when {
+            on && minutesLeft != null -> "Airco staat aan · nog $minutesLeft min"
+            on -> "Airco staat aan"
+            else -> "Verwarmt (of koelt) de auto naar de ingestelde temperatuur"
+        }
+    }
+
+    private fun togglePreheat() {
+        val e = carClimateEntity ?: return
+        val turnOn = !preheatOn
+        preheatInfo.text = if (turnOn) "Opdracht naar de auto sturen…" else "Airco uitzetten…"
+        thread {
+            val r = runCatching {
+                if (turnOn) haRequest("POST", "/api/services/climate/set_temperature", JSONObject().put("entity_id", e)
+                    .put("temperature", preheatTempPref()).put("hvac_mode", "heat_cool").toString())
+                else haRequest("POST", "/api/services/climate/set_hvac_mode", JSONObject().put("entity_id", e).put("hvac_mode", "off").toString())
+            }
+            runOnUiThread {
+                if (r.isSuccess) showPreheat(turnOn, null)
+                else preheatInfo.text = "Mislukt: ${r.exceptionOrNull()?.message ?: "onbekende fout"}"
+            }
+        }
+    }
+    @Volatile private var carAircoLeftEntity: String? = null
     @Volatile private var carLimitEntity: String? = null
 
     private lateinit var carLocation: TextView
@@ -3942,6 +4034,8 @@ class MainActivity : Activity() {
         // Regel 3: schuif voor de laadlimiet
         chargeSlider.seek.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         status.addView(chargeSlider.seek)
+        // Regel 4: voorverwarmen (airco van de auto), alleen als de integratie dat kan
+        status.addView(buildPreheatRow())
         fritzList.addView(status)
 
         // Laadvenster
@@ -3951,7 +4045,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             addView(TextView(this@MainActivity).apply {
                 text = "Laden tussen"
-                textSize = 17f
+                textSize = 15f
                 setTextColor(Color.WHITE)
                 setTypeface(typeface, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -3961,10 +4055,11 @@ class MainActivity : Activity() {
             addView(carEnabled)
         })
         fun timeBtn(onPick: (Int) -> Unit, get: () -> Int) = Button(this).apply {
-            textSize = 26f
+            textSize = 19f
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(12).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(0, dp(72), 1f)
+            setPadding(0, 0, 0, 0); minHeight = 0; minimumHeight = 0
+            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
             setOnClickListener {
                 val m = get()
                 android.app.TimePickerDialog(this@MainActivity, { _, h, min -> onPick(h * 60 + min) }, m / 60, m % 60, true).show()
@@ -3975,43 +4070,47 @@ class MainActivity : Activity() {
         win.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, dp(4))
+            setPadding(0, dp(6), 0, dp(2))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                addView(label("van"))
-                addView(carFrom.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)) })
+                addView(label("van").apply { textSize = 12f })
+                addView(carFrom.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)) })
             })
-            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(12), 1))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                addView(label("tot"))
-                addView(carTo.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)) })
+                addView(label("tot").apply { textSize = 12f })
+                addView(carTo.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)) })
             })
         })
-        carInfo = TextView(this).apply { textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(8), 0, dp(8)) }
+        carInfo = TextView(this).apply { textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(6), 0, dp(6)) }
         win.addView(carInfo)
         // Grote knop: laadopdracht geven of intrekken. Zonder opdracht laadt de paal niet.
         carArm = Button(this).apply {
-            textSize = 17f
+            textSize = 15f
             setTextColor(Color.BLACK)
             setTypeface(typeface, Typeface.BOLD)
-            background = GradientDrawable().apply { setColor(0xFF4FC3F7.toInt()); cornerRadius = dp(14).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(60)).apply { topMargin = dp(4) }
+            setPadding(0, 0, 0, 0); minHeight = 0; minimumHeight = 0
+            background = GradientDrawable().apply { setColor(0xFF4FC3F7.toInt()); cornerRadius = dp(12).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(2) }
             text = "⚡  Laden in dit tijdvak"
             setOnClickListener { if (carArmed) disarmCar() else saveCarWindow(arm = true) }
         }
         win.addView(carArm)
         carSave = Button(this).apply {
             text = "Alleen tijden opslaan"
+            textSize = 13f
+            setPadding(0, 0, 0, 0); minHeight = 0; minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply { topMargin = dp(6) }
             setOnClickListener { saveCarWindow(arm = carArmed) }
         }
         win.addView(carSave)
         carSwitchLabel = TextView(this).apply {
             textSize = 12f
             setTextColor(0xFF777777.toInt())
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(6), 0, 0)
             isClickable = true
             setOnClickListener { chooseCarSwitch {} }
         }
@@ -4020,13 +4119,32 @@ class MainActivity : Activity() {
 
         // Openbare laadpalen in de buurt (NDW, alle aanbieders)
         val near = card()
-        near.addView(label("🔌  Laadpalen in de buurt"))
+        // Ingeklapt tot je erop tikt (scheelt ruimte en zoekopdrachten); de keuze wordt onthouden
+        nearOpen = prefs().getBoolean("near_open", false)
+        val nearBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val nearHead = TextView(this).apply {
+            textSize = 15f; setTextColor(Color.WHITE); isClickable = true
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        fun paintNearHead() {
+            nearHead.text = (if (nearOpen) "▾  " else "▸  ") + "🔌  Laadpalen in de buurt"
+            nearBody.visibility = if (nearOpen) View.VISIBLE else View.GONE
+        }
+        nearHead.setOnClickListener {
+            nearOpen = !nearOpen
+            prefs().edit().putBoolean("near_open", nearOpen).apply()
+            paintNearHead()
+            if (nearOpen) loadChargers()
+        }
+        near.addView(nearHead)
+        near.addView(nearBody)
         val nearChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, dp(4)) }
-        near.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(nearChips) })
+        nearBody.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(nearChips) })
         nearStatus = TextView(this).apply { textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(4), 0, dp(4)) }
-        near.addView(nearStatus)
+        nearBody.addView(nearStatus)
         nearList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        near.addView(nearList)
+        nearBody.addView(nearList)
+        paintNearHead()
         val chipViews = mutableListOf<TextView>()
         fun paintNearChips() {
             val sel = listOf(nearMode == 0, nearMode == 1, nearMode == 2, nearMode == 3, nearFast, nearBelgium)
@@ -4208,7 +4326,10 @@ class MainActivity : Activity() {
         return Triple(la, lo, if (nearMode == 1) "huis (auto-locatie niet bekend)" else "huis")
     }
 
+    private var nearOpen = false
+
     private fun loadChargers() {
+        if (!nearOpen) return   // ingeklapt: niets ophalen
         val my = ++nearSeq
         if (nearMode == 0) {
             nearStatus.text = "Locatie bepalen…"
@@ -4486,7 +4607,14 @@ class MainActivity : Activity() {
             val loc = runCatching { carWhere() }.getOrNull()
             val limit = carLimitEntity?.let { stateOf(it) }?.takeIf { it.optString("state").toDoubleOrNull() != null }
             val price = stateOf(DASH_PRICE)
-            runOnUiThread { showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price) }
+            val clim = carClimateEntity?.let { stateOf(it) }
+            val aircoLeft = carAircoLeftEntity?.let { stateOf(it) }?.optString("state")?.toDoubleOrNull()?.toInt()
+            runOnUiThread {
+                showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price)
+                // Voorverwarmen alleen tonen als de integratie een airco heeft
+                preheatRow.visibility = if (clim == null || clim.optString("state") == "unavailable") View.GONE else View.VISIBLE
+                if (clim != null) showPreheat(clim.optString("state").let { it != "off" && it != "unavailable" }, aircoLeft)
+            }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
             val cfg = runCatching {
                 JSONObject(haRequest("GET", "/api/config/automation/config/$CAR_AUTOMATION_ID", null))
