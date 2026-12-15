@@ -3777,6 +3777,8 @@ class MainActivity : Activity() {
             if (preheatOn) carClimateEntity?.let { e ->
                 thread { quietService("climate/set_temperature", JSONObject().put("entity_id", e).put("temperature", t)) }
             }
+            // Staat er een planning: die krijgt de nieuwe temperatuur ook
+            preheatPlan?.takeIf { it.active }?.let { savePreheatPlan(it.copy(temp = t), quiet = true) }
         }
         preheatBtn = TextView(this).apply {
             textSize = 14f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
@@ -3787,6 +3789,15 @@ class MainActivity : Activity() {
             setOnClickListener { togglePreheat() }
         }
         preheatInfo = TextView(this).apply { textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(2), 0, 0) }
+        preheatPlanView = TextView(this).apply {
+            textSize = 13f; setTextColor(0xFFFFB74D.toInt())
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(0xFF242424.toInt()) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            isClickable = true
+            setOnClickListener { showPreheatPlanDialog() }
+        }
+        showPreheatPlan(null)
         preheatRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, 0)
@@ -3804,6 +3815,7 @@ class MainActivity : Activity() {
                 addView(preheatBtn)
             })
             addView(preheatInfo)
+            addView(preheatPlanView)
         }
         preheatTemp.text = String.format(java.util.Locale("nl", "NL"), "%.1f°", preheatTempPref())
         showPreheat(false, null)
@@ -3840,6 +3852,186 @@ class MainActivity : Activity() {
     }
     @Volatile private var carAircoLeftEntity: String? = null
     @Volatile private var carLimitEntity: String? = null
+
+    // ── Voorverwarmen inplannen (automatisering in HA, werkt ook als de app dicht is) ──
+    private val PREHEAT_AUTOMATION_ID = "thuisbasis_voorverwarmen"
+    private val PREHEAT_AUTOMATION_ENTITY = "automation.thuisbasis_voorverwarmen"
+    private val PLAN_DAYS = listOf("mon" to "ma", "tue" to "di", "wed" to "wo", "thu" to "do", "fri" to "vr", "sat" to "za", "sun" to "zo")
+    private data class PreheatPlan(val days: List<String>, val minute: Int, val repeat: Boolean, val temp: Double, val active: Boolean)
+    private lateinit var preheatPlanView: TextView
+    private var preheatPlan: PreheatPlan? = null
+
+    /** Planning uit de HA-automatisering lezen (beschrijving bevat de instellingen). Op een achtergrondthread aanroepen. */
+    private fun loadPreheatPlan(): PreheatPlan? {
+        val cfg = runCatching { JSONObject(haRequest("GET", "/api/config/automation/config/$PREHEAT_AUTOMATION_ID", null)) }.getOrNull() ?: return null
+        val d = cfg.optString("description")
+        val m = Regex("PLAN days=([a-z,]+) time=(\\d{2}):(\\d{2}) repeat=([01]) temp=([0-9.]+)").find(d) ?: return null
+        val (days, h, mi, rep, t) = m.destructured
+        val active = stateOf(PREHEAT_AUTOMATION_ENTITY)?.optString("state") == "on"
+        return PreheatPlan(days.split(",").filter { it.isNotEmpty() }, h.toInt() * 60 + mi.toInt(), rep == "1", t.toDoubleOrNull() ?: 20.0, active)
+    }
+
+    private fun planDaysText(days: List<String>): String {
+        val order = PLAN_DAYS.map { it.first }
+        val sorted = days.sortedBy { order.indexOf(it) }
+        return when (sorted) {
+            order -> "elke dag"
+            order.take(5) -> "ma t/m vr"
+            order.takeLast(2) -> "za en zo"
+            else -> sorted.joinToString(", ") { d -> PLAN_DAYS.first { it.first == d }.second }
+        }
+    }
+
+    /** Eerstvolgende moment waarop de planning afgaat. */
+    private fun nextPlanTime(p: PreheatPlan): java.util.Calendar? {
+        val map = mapOf("mon" to java.util.Calendar.MONDAY, "tue" to java.util.Calendar.TUESDAY, "wed" to java.util.Calendar.WEDNESDAY,
+            "thu" to java.util.Calendar.THURSDAY, "fri" to java.util.Calendar.FRIDAY, "sat" to java.util.Calendar.SATURDAY, "sun" to java.util.Calendar.SUNDAY)
+        val wanted = p.days.mapNotNull { map[it] }.toSet()
+        val now = java.util.Calendar.getInstance()
+        for (i in 0..7) {
+            val c = java.util.Calendar.getInstance().apply {
+                add(java.util.Calendar.DAY_OF_YEAR, i)
+                set(java.util.Calendar.HOUR_OF_DAY, p.minute / 60); set(java.util.Calendar.MINUTE, p.minute % 60)
+                set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+            }
+            if (c.get(java.util.Calendar.DAY_OF_WEEK) in wanted && c.after(now)) return c
+        }
+        return null
+    }
+
+    private fun showPreheatPlan(p: PreheatPlan?) {
+        preheatPlan = p
+        if (!::preheatPlanView.isInitialized) return
+        val tempTxt = { t: Double -> String.format(java.util.Locale("nl", "NL"), "%.1f°", t) }
+        preheatPlanView.text = if (p == null || !p.active) "⏰  Geen planning · tik om voorverwarmen in te plannen"
+        else {
+            val next = nextPlanTime(p)
+            val nextTxt = next?.let {
+                val today = java.util.Calendar.getInstance()
+                val tomorrow = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, 1) }
+                val sameDay = { a: java.util.Calendar, b: java.util.Calendar -> a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) && a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR) }
+                when {
+                    sameDay(it, today) -> "vandaag"
+                    sameDay(it, tomorrow) -> "morgen"
+                    else -> java.text.SimpleDateFormat("EEEE d MMM", NL).format(it.time)
+                } + " " + hhmm(p.minute)
+            }
+            if (p.repeat) "⏰  ${planDaysText(p.days)} om ${hhmm(p.minute)} naar ${tempTxt(p.temp)}" + (nextTxt?.let { "\nVolgende keer: $it" } ?: "")
+            else "⏰  Eenmalig: ${nextTxt ?: hhmm(p.minute)} naar ${tempTxt(p.temp)}"
+        }
+        preheatPlanView.setTextColor(if (p?.active == true) 0xFFFFB74D.toInt() else 0xFF9A9A9A.toInt())
+    }
+
+    private fun showPreheatPlanDialog() {
+        val cur = preheatPlan?.takeIf { it.active }
+        val sel = (cur?.days ?: listOf("mon", "tue", "wed", "thu", "fri")).toMutableSet()
+        var minute = cur?.minute ?: (7 * 60 + 30)
+        var repeat = cur?.repeat ?: true
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(4)) }
+        fun label(t: String) = TextView(this).apply { text = t; textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(10), 0, dp(6)) }
+
+        box.addView(label("Dagen"))
+        val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chips = PLAN_DAYS.map { (key, short) ->
+            TextView(this).apply {
+                text = short; textSize = 14f; gravity = Gravity.CENTER; setTypeface(typeface, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) }
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL }
+                fun paint() {
+                    val on = key in sel
+                    (background as GradientDrawable).setColor(if (on) 0xFFFF8A50.toInt() else 0xFF2A2A2A.toInt())
+                    setTextColor(if (on) Color.BLACK else Color.WHITE)
+                }
+                paint()
+                isClickable = true
+                setOnClickListener { if (key in sel) sel.remove(key) else sel.add(key); paint() }
+            }
+        }
+        chips.forEach { dayRow.addView(it) }
+        box.addView(dayRow)
+
+        box.addView(label("Starttijd"))
+        val timeBtn = TextView(this).apply {
+            text = hhmm(minute); textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+            background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0xFF2A2A2A.toInt()) }
+            isClickable = true
+        }
+        timeBtn.setOnClickListener {
+            android.app.TimePickerDialog(this, { _, h, m -> minute = h * 60 + m; timeBtn.text = hhmm(minute) }, minute / 60, minute % 60, true).show()
+        }
+        box.addView(timeBtn)
+
+        val rep = android.widget.CheckBox(this).apply {
+            text = "Elke week herhalen"; isChecked = repeat; setTextColor(Color.WHITE)
+            setPadding(dp(4), dp(10), 0, dp(4))
+            setOnCheckedChangeListener { _, c -> repeat = c }
+        }
+        box.addView(rep)
+        box.addView(TextView(this).apply {
+            text = "De airco gaat op de starttijd aan en verwarmt naar ${String.format(java.util.Locale("nl", "NL"), "%.1f°", preheatTempPref())} " +
+                "(de temperatuur op de regel hierboven). Zonder herhalen gebeurt het één keer, op de eerstvolgende gekozen dag. " +
+                "Home Assistant regelt dit, ook als de app dicht is."
+            textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(8), 0, 0)
+        })
+
+        val b = AlertDialog.Builder(this)
+            .setTitle("Voorverwarmen inplannen")
+            .setView(box)
+            .setPositiveButton("Opslaan", null)
+            .setNegativeButton("Annuleren", null)
+        if (cur != null) b.setNeutralButton("Planning wissen") { _, _ -> clearPreheatPlan() }
+        val dlg = b.create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (sel.isEmpty()) { Toast.makeText(this, "Kies minstens één dag", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
+                savePreheatPlan(PreheatPlan(sel.toList(), minute, repeat, preheatTempPref(), true), quiet = false)
+                dlg.dismiss()
+            }
+        }
+        dlg.show()
+    }
+
+    /** Automatisering in HA schrijven en aanzetten. */
+    private fun savePreheatPlan(p: PreheatPlan, quiet: Boolean) {
+        val e = carClimateEntity ?: run { if (!quiet) Toast.makeText(this, "Geen airco gevonden bij de auto", Toast.LENGTH_SHORT).show(); return }
+        val order = PLAN_DAYS.map { it.first }
+        val days = p.days.sortedBy { order.indexOf(it) }
+        if (!quiet) preheatPlanView.text = "⏰  Planning opslaan…"
+        thread {
+            val r = runCatching {
+                val actions = JSONArray()
+                    .put(JSONObject().put("action", "climate.set_temperature").put("target", JSONObject().put("entity_id", e))
+                        .put("data", JSONObject().put("temperature", p.temp).put("hvac_mode", "heat_cool")))
+                // Eenmalig: na afgaan zet de planning zichzelf uit
+                if (!p.repeat) actions.put(JSONObject().put("action", "automation.turn_off")
+                    .put("target", JSONObject().put("entity_id", PREHEAT_AUTOMATION_ENTITY)))
+                val cfg = JSONObject()
+                    .put("id", PREHEAT_AUTOMATION_ID)
+                    .put("alias", "Thuisbasis voorverwarmen")
+                    .put("description", "Auto voorverwarmen, ingepland in de Thuisbasis-app. PLAN days=${days.joinToString(",")} time=${hhmm(p.minute)} repeat=${if (p.repeat) 1 else 0} temp=${p.temp}")
+                    .put("mode", "single")
+                    .put("triggers", JSONArray().put(JSONObject().put("trigger", "time").put("at", hhmm(p.minute) + ":00")))
+                    .put("conditions", JSONArray().put(JSONObject().put("condition", "time").put("weekday", JSONArray(days))))
+                    .put("actions", actions)
+                haRequest("POST", "/api/config/automation/config/$PREHEAT_AUTOMATION_ID", cfg.toString())
+                Thread.sleep(1_200)   // HA laadt de automatiseringen opnieuw
+                haRequest("POST", "/api/services/automation/turn_on", JSONObject().put("entity_id", PREHEAT_AUTOMATION_ENTITY).toString())
+            }
+            runOnUiThread {
+                if (r.isSuccess) showPreheatPlan(p.copy(days = days, active = true))
+                else if (!quiet) preheatPlanView.text = "⏰  Opslaan mislukt: ${r.exceptionOrNull()?.message ?: "onbekende fout"}"
+            }
+        }
+    }
+
+    private fun clearPreheatPlan() {
+        preheatPlanView.text = "⏰  Planning wissen…"
+        thread {
+            quietService("automation/turn_off", JSONObject().put("entity_id", PREHEAT_AUTOMATION_ENTITY))
+            runOnUiThread { showPreheatPlan(preheatPlan?.copy(active = false)) }
+        }
+    }
 
     private lateinit var carLocation: TextView
     @Volatile private var carLatLon: Pair<Double, Double>? = null
@@ -4609,11 +4801,13 @@ class MainActivity : Activity() {
             val price = stateOf(DASH_PRICE)
             val clim = carClimateEntity?.let { stateOf(it) }
             val aircoLeft = carAircoLeftEntity?.let { stateOf(it) }?.optString("state")?.toDoubleOrNull()?.toInt()
+            val plan = if (clim != null) loadPreheatPlan() else null
             runOnUiThread {
                 showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price)
                 // Voorverwarmen alleen tonen als de integratie een airco heeft
                 preheatRow.visibility = if (clim == null || clim.optString("state") == "unavailable") View.GONE else View.VISIBLE
                 if (clim != null) showPreheat(clim.optString("state").let { it != "off" && it != "unavailable" }, aircoLeft)
+                if (clim != null) showPreheatPlan(plan)
             }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
             val cfg = runCatching {
