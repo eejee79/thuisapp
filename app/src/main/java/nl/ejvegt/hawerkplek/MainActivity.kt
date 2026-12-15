@@ -3797,6 +3797,15 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { showPreheatPlanDialog() }
         }
+        skodaTimersView = TextView(this).apply {
+            textSize = 13f; setTextColor(0xFF4FC3F7.toInt())
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(0xFF242424.toInt()) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { showSkodaTimersDialog() }
+        }
         showPreheatPlan(null)
         preheatRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3815,6 +3824,7 @@ class MainActivity : Activity() {
                 addView(preheatBtn)
             })
             addView(preheatInfo)
+            addView(skodaTimersView)
             addView(preheatPlanView)
         }
         preheatTemp.text = String.format(java.util.Locale("nl", "NL"), "%.1f°", preheatTempPref())
@@ -3903,7 +3913,8 @@ class MainActivity : Activity() {
         preheatPlan = p
         if (!::preheatPlanView.isInitialized) return
         val tempTxt = { t: Double -> String.format(java.util.Locale("nl", "NL"), "%.1f°", t) }
-        preheatPlanView.text = if (p == null || !p.active) "⏰  Geen planning · tik om voorverwarmen in te plannen"
+        preheatPlanView.text = if ((p == null || !p.active) && skodaTimers != null) "＋  Extra planning via Home Assistant"
+        else if (p == null || !p.active) "⏰  Geen planning · tik om voorverwarmen in te plannen"
         else {
             val next = nextPlanTime(p)
             val nextTxt = next?.let {
@@ -4021,6 +4032,202 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (r.isSuccess) showPreheatPlan(p.copy(days = days, active = true))
                 else if (!quiet) preheatPlanView.text = "⏰  Opslaan mislukt: ${r.exceptionOrNull()?.message ?: "onbekende fout"}"
+            }
+        }
+    }
+
+    // ── Vertrektijden uit de auto zelf (Škoda API Connect: sensor "Laadlocatie", attribuut timers) ──
+    private data class SkodaTimer(val id: Int, val enabled: Boolean, val time: String, val oneOff: Boolean, val days: List<String>)
+    private data class SkodaTimers(val profile: String, val target: String?, val timers: List<SkodaTimer>)
+    private lateinit var skodaTimersView: TextView
+    private var skodaTimers: SkodaTimers? = null
+    private val SK_DAYS = listOf("MONDAY" to "ma", "TUESDAY" to "di", "WEDNESDAY" to "wo", "THURSDAY" to "do", "FRIDAY" to "vr", "SATURDAY" to "za", "SUNDAY" to "zo")
+
+    /** Op een achtergrondthread: vertrektijden van het laadprofiel waar de auto nu staat. Kost geen Škoda-API-verzoeken. */
+    private fun loadSkodaTimers(): SkodaTimers? {
+        val tpl = """
+            {%- set ns = namespace(s=none, t=none) -%}
+            {%- for e in states.sensor if e.attributes.profiles is defined and e.attributes.profiles is list and device_id(e.entity_id) is not none -%}
+              {%- if ns.s is none -%}{%- set ns.s = e.entity_id -%}{%- endif -%}
+            {%- endfor -%}
+            {%- if ns.s is not none -%}
+              {%- set p = states(ns.s) -%}
+              {%- for e in device_entities(device_id(ns.s)) if e.split('.')[0] in ['select','number','switch'] and (p ~ ':') in (state_attr(e, 'friendly_name') or '') -%}
+                {%- if ns.t is none -%}{%- set ns.t = e -%}{%- endif -%}
+              {%- endfor -%}
+              {{ {'profile': p, 'target': ns.t, 'timers': state_attr(ns.s, 'timers') or []} | to_json }}
+            {%- endif -%}
+        """.trimIndent()
+        val txt = runCatching { haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).trim() }.getOrNull()
+        if (txt.isNullOrEmpty()) return null
+        return runCatching {
+            val o = JSONObject(txt)
+            val arr = o.optJSONArray("timers") ?: JSONArray()
+            val list = (0 until arr.length()).mapNotNull { i ->
+                val t = arr.optJSONObject(i) ?: return@mapNotNull null
+                val d = t.opt("days")
+                val days = when (d) {
+                    is JSONArray -> (0 until d.length()).map { d.optString(it) }
+                    is String -> listOf(d)
+                    else -> emptyList()
+                }
+                SkodaTimer(t.optInt("id"), t.optBoolean("enabled"), t.optString("time").take(5), t.optString("type") == "ONE_OFF", days)
+            }
+            val prof = o.optString("profile")
+            if (list.isEmpty() || prof in listOf("unknown", "unavailable", "")) null
+            else SkodaTimers(prof, o.optString("target").takeIf { it.isNotEmpty() && it != "null" }, list)
+        }.getOrNull()
+    }
+
+    private fun skDayShort(d: String): String = SK_DAYS.firstOrNull { it.first == d }?.second
+        ?: runCatching { java.text.SimpleDateFormat("EEE d MMM", NL).format(java.text.SimpleDateFormat("yyyy-MM-dd", NL).parse(d.take(10))!!) }.getOrDefault(d)
+
+    private fun skDaysText(t: SkodaTimer): String {
+        if (t.oneOff) return "eenmalig " + (t.days.firstOrNull()?.let { skDayShort(it) } ?: "")
+        val order = SK_DAYS.map { it.first }
+        val sorted = t.days.sortedBy { order.indexOf(it) }
+        return when (sorted) {
+            order -> "elke dag"
+            order.take(5) -> "ma t/m vr"
+            order.takeLast(2) -> "za en zo"
+            else -> sorted.joinToString(", ") { skDayShort(it) }
+        }
+    }
+
+    private fun showSkodaTimers(st: SkodaTimers?) {
+        skodaTimers = st
+        if (!::skodaTimersView.isInitialized) return
+        if (st == null) { skodaTimersView.visibility = View.GONE; showPreheatPlan(preheatPlan); return }
+        skodaTimersView.visibility = View.VISIBLE
+        val on = st.timers.filter { it.enabled }
+        skodaTimersView.text = "🚗  Vertrektijden in de auto (${st.profile})\n" + (
+            if (on.isEmpty()) "Geen actief · tik om in te stellen"
+            else on.joinToString("\n") { "${it.time}  ·  ${skDaysText(it)}" })
+        skodaTimersView.setTextColor(if (on.isEmpty()) 0xFF9A9A9A.toInt() else 0xFF4FC3F7.toInt())
+        showPreheatPlan(preheatPlan)
+    }
+
+    private fun showSkodaTimersDialog() {
+        val st = skodaTimers ?: return
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(4)) }
+        data class Edit(var enabled: Boolean, var minute: Int, var repeat: Boolean, val days: MutableSet<String>)
+        val edits = st.timers.map { t ->
+            val m = t.time.split(":").let { (it.getOrNull(0)?.toIntOrNull() ?: 7) * 60 + (it.getOrNull(1)?.toIntOrNull() ?: 0) }
+            // Eenmalig met een datum i.p.v. een dag: als dag van die datum tonen
+            val days = t.days.map { d ->
+                if (SK_DAYS.any { it.first == d }) d else runCatching {
+                    val c = java.util.Calendar.getInstance().apply { time = java.text.SimpleDateFormat("yyyy-MM-dd", NL).parse(d.take(10))!! }
+                    SK_DAYS[(c.get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7].first
+                }.getOrDefault("MONDAY")
+            }
+            Edit(t.enabled, m, !t.oneOff, days.toMutableSet())
+        }
+        st.timers.forEachIndexed { i, _ ->
+            val ed = edits[i]
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0xFF242424.toInt()) }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+            }
+            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val timeBtn = TextView(this).apply {
+                text = hhmm(ed.minute); textSize = 22f; setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                isClickable = true
+            }
+            timeBtn.setOnClickListener {
+                android.app.TimePickerDialog(this, { _, h, m -> ed.minute = h * 60 + m; timeBtn.text = hhmm(ed.minute) }, ed.minute / 60, ed.minute % 60, true).show()
+            }
+            val sw = android.widget.Switch(this).apply { isChecked = ed.enabled; setOnCheckedChangeListener { _, c -> ed.enabled = c } }
+            head.addView(TextView(this).apply { text = "Vertrektijd ${i + 1}   "; textSize = 13f; setTextColor(0xFF9A9A9A.toInt()) })
+            head.addView(timeBtn); head.addView(sw)
+            card.addView(head)
+            val dayRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+            val chips = mutableListOf<() -> Unit>()
+            SK_DAYS.forEach { (key, short) ->
+                val c = TextView(this).apply {
+                    text = short; textSize = 13f; gravity = Gravity.CENTER; setTypeface(typeface, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(3) }
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL }
+                    isClickable = true
+                }
+                val paint = {
+                    val on = key in ed.days
+                    (c.background as GradientDrawable).setColor(if (on) 0xFF4FC3F7.toInt() else 0xFF333333.toInt())
+                    c.setTextColor(if (on) Color.BLACK else Color.WHITE)
+                }
+                chips += paint; paint()
+                c.setOnClickListener {
+                    if (ed.repeat) { if (key in ed.days) ed.days.remove(key) else ed.days.add(key) }
+                    else { ed.days.clear(); ed.days.add(key) }   // eenmalig: één dag
+                    chips.forEach { it() }
+                }
+                dayRow.addView(c)
+            }
+            card.addView(dayRow)
+            card.addView(android.widget.CheckBox(this).apply {
+                text = "Elke week herhalen"; isChecked = ed.repeat; setTextColor(Color.WHITE)
+                setOnCheckedChangeListener { _, ch ->
+                    ed.repeat = ch
+                    if (!ch && ed.days.size > 1) { val f = SK_DAYS.map { it.first }.first { it in ed.days }; ed.days.clear(); ed.days.add(f); chips.forEach { it() } }
+                }
+            })
+            box.addView(card)
+        }
+        box.addView(TextView(this).apply {
+            text = "Dit zijn de vertrektijden die in de auto staan (laadprofiel ${st.profile}), dezelfde als in de MyŠkoda-app. " +
+                "De auto zorgt dat hij op die tijd klaar is; of hij dan ook voorverwarmt, stel je per vertrektijd in de MyŠkoda-app in. " +
+                "Opslaan kost 2–3 van de 20 Škoda-verzoeken per uur."
+            textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(10), 0, 0)
+        })
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Vertrektijden in de auto")
+            .setView(scroll)
+            .setPositiveButton("Opslaan", null)
+            .setNegativeButton("Annuleren", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (edits.any { it.enabled && it.days.isEmpty() }) {
+                    Toast.makeText(this, "Kies voor elke actieve vertrektijd minstens één dag", Toast.LENGTH_SHORT).show(); return@setOnClickListener
+                }
+                val order = SK_DAYS.map { it.first }
+                val changes = JSONArray()
+                st.timers.forEachIndexed { i, t ->
+                    val ed = edits[i]
+                    val days = ed.days.sortedBy { order.indexOf(it) }
+                    val same = ed.enabled == t.enabled && hhmm(ed.minute) == t.time && ed.repeat == !t.oneOff &&
+                        (if (ed.repeat) days == t.days.sortedBy { order.indexOf(it) } else days.firstOrNull() == t.days.firstOrNull())
+                    if (same) return@forEachIndexed
+                    val c = JSONObject().put("id", t.id).put("enabled", ed.enabled).put("time", hhmm(ed.minute))
+                    if (days.isNotEmpty()) { if (ed.repeat) c.put("days", JSONArray(days)) else c.put("one_off_day", days.first()) }
+                    changes.put(c)
+                }
+                dlg.dismiss()
+                if (changes.length() > 0) saveSkodaTimers(st, changes)
+            }
+        }
+        dlg.show()
+    }
+
+    private fun saveSkodaTimers(st: SkodaTimers, changes: JSONArray) {
+        val target = st.target ?: run {
+            Toast.makeText(this, "Geen entiteit van het laadprofiel gevonden om naar te sturen", Toast.LENGTH_LONG).show(); return
+        }
+        skodaTimersView.text = "🚗  Vertrektijden naar de auto sturen…"
+        thread {
+            val r = runCatching {
+                haRequest("POST", "/api/services/skoda_api_connect/update_charging_profile",
+                    JSONObject().put("entity_id", target).put("timers", changes).toString())
+            }
+            runOnUiThread {
+                if (r.isSuccess) {
+                    Toast.makeText(this, "Vertrektijden opgeslagen in de auto", Toast.LENGTH_SHORT).show()
+                    handler.postDelayed({ refreshCar() }, 4_000)
+                } else {
+                    skodaTimersView.text = "🚗  Opslaan mislukt: ${r.exceptionOrNull()?.message ?: "onbekende fout"}"
+                }
             }
         }
     }
@@ -4802,12 +5009,13 @@ class MainActivity : Activity() {
             val clim = carClimateEntity?.let { stateOf(it) }
             val aircoLeft = carAircoLeftEntity?.let { stateOf(it) }?.optString("state")?.toDoubleOrNull()?.toInt()
             val plan = if (clim != null) loadPreheatPlan() else null
+            val skTimers = if (clim != null) loadSkodaTimers() else null
             runOnUiThread {
                 showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price)
                 // Voorverwarmen alleen tonen als de integratie een airco heeft
                 preheatRow.visibility = if (clim == null || clim.optString("state") == "unavailable") View.GONE else View.VISIBLE
                 if (clim != null) showPreheat(clim.optString("state").let { it != "off" && it != "unavailable" }, aircoLeft)
-                if (clim != null) showPreheatPlan(plan)
+                if (clim != null) { preheatPlan = plan; showSkodaTimers(skTimers) }
             }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
             val cfg = runCatching {
