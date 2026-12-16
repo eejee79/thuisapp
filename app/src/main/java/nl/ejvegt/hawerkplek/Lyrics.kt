@@ -19,12 +19,14 @@ object LyricsApi {
     class Lyrics(val lines: List<Pair<Double, String>>, val plain: String?)
 
     private val cache = ConcurrentHashMap<String, java.util.Optional<Lyrics>>()
+    private class NotFound : java.io.IOException("niet gevonden")
 
     private fun get(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 6_000
         c.readTimeout = 10_000
         c.setRequestProperty("User-Agent", "Thuisbasis (prive app)")
+        if (c.responseCode == 404) throw NotFound()
         if (c.responseCode !in 200..299) throw java.io.IOException("lrclib ${c.responseCode}")
         return c.inputStream.bufferedReader().use { it.readText() }
     }
@@ -135,23 +137,26 @@ object LyricsApi {
         val key = "${mainArtist.lowercase()}|${clean.lowercase()}"
         cache[key]?.let { return if (it.isPresent) it.get() else null }
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
-        fun search(url: String): Lyrics? = runCatching {
+        var netError = false
+        fun <T> tryNet(f: () -> T?): T? = try { f() } catch (e: NotFound) { null } catch (e: Exception) { netError = true; null }
+        fun search(url: String): Lyrics? = tryNet {
             val arr = JSONArray(get(url))
             val list = (0 until arr.length()).map { arr.getJSONObject(it) }
             // Liefst een treffer met tijden per regel en ongeveer dezelfde duur
             fun synced(o: JSONObject) = o.optString("syncedLyrics").let { it.isNotBlank() && it != "null" }
             fun durOk(o: JSONObject) = durationSec == null || durationSec <= 0 || kotlin.math.abs(o.optDouble("duration", 0.0) - durationSec) < 4
             (list.firstOrNull { synced(it) && durOk(it) } ?: list.firstOrNull { synced(it) } ?: list.firstOrNull())?.let { parse(it) }
-        }.getOrNull()
-        val r = runCatching {
+        }
+        val r = tryNet {
             var url = "https://lrclib.net/api/get?artist_name=${enc(mainArtist)}&track_name=${enc(clean)}"
             if (album != null) url += "&album_name=${enc(album)}"
             if (durationSec != null && durationSec > 0) url += "&duration=${durationSec.toInt()}"
             parse(JSONObject(get(url)))
-        }.getOrNull()
+        }
             ?: search("https://lrclib.net/api/search?artist_name=${enc(mainArtist)}&track_name=${enc(clean)}")
             ?: search("https://lrclib.net/api/search?q=${enc("$mainArtist $clean")}")
-        cache[key] = java.util.Optional.ofNullable(r)
+        // Alleen onthouden als LRCLIB echt antwoordde (bij een netwerkfout later opnieuw proberen)
+        if (r != null || !netError) cache[key] = java.util.Optional.ofNullable(r)
         return r
     }
 }
@@ -198,9 +203,11 @@ class LyricsBar(ctx: Context, private val accent: Int, private val onShowAll: (S
     }
 
     /** Nieuw nummer met een eigen zoekfunctie (bijv. .lrc of tekst in het bestand). [k] = welk nummer. */
+    private var retryAt = 0L
     fun loadWith(k: String, finder: () -> LyricsApi.Lyrics?) {
-        if (k == key) return
+        if (k == key && (lyrics != null || System.currentTimeMillis() < retryAt)) return
         key = k
+        retryAt = Long.MAX_VALUE   // bezig met zoeken
         lyrics = null
         visibility = GONE
         shownIdx = -2
@@ -209,7 +216,7 @@ class LyricsBar(ctx: Context, private val accent: Int, private val onShowAll: (S
             post {
                 if (key != k) return@post
                 lyrics = l
-                if (l == null) return@post
+                if (l == null) { retryAt = System.currentTimeMillis() + 30_000; return@post }
                 visibility = VISIBLE
                 if (l.lines.isEmpty()) {
                     prev.text = ""; next.text = ""
