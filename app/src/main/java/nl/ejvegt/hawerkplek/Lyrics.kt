@@ -129,7 +129,27 @@ object LyricsApi {
     }
 
     /** Zoekt de tekst; null = niets gevonden. Blokkeert (aanroepen in een achtergrondthread). */
-    fun find(artist: String, title: String, album: String?, durationSec: Double?): Lyrics? {
+    /**
+     * Tekst naar gewone letters: sommige (scene)releases gebruiken in de tags letters die op Latijnse
+     * lijken maar het niet zijn (brede of "wiskundige" letters, Cyrillisch/Grieks), of rare spaties.
+     */
+    fun plainText(s: String): String {
+        val n = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC)
+        val map = mapOf(
+            'А' to 'A', 'В' to 'B', 'Е' to 'E', 'К' to 'K', 'М' to 'M', 'Н' to 'H', 'О' to 'O', 'Р' to 'P', 'С' to 'C', 'Т' to 'T', 'Х' to 'X',
+            'а' to 'a', 'е' to 'e', 'о' to 'o', 'р' to 'p', 'с' to 'c', 'у' to 'y', 'х' to 'x', 'і' to 'i', 'І' to 'I', 'ј' to 'j', 'ѕ' to 's',
+            'Α' to 'A', 'Β' to 'B', 'Ε' to 'E', 'Ζ' to 'Z', 'Η' to 'H', 'Ι' to 'I', 'Κ' to 'K', 'Μ' to 'M', 'Ν' to 'N', 'Ο' to 'O', 'Ρ' to 'P',
+            'Τ' to 'T', 'Υ' to 'Y', 'Χ' to 'X', 'ο' to 'o', 'ι' to 'i', 'κ' to 'k', 'ν' to 'v',
+        )
+        return n.map { c -> map[c] ?: if (Character.isSpaceChar(c)) ' ' else c }
+            .filter { Character.getType(it) != Character.FORMAT.toInt() && Character.getType(it) != Character.NON_SPACING_MARK.toInt() || it.isLetterOrDigit() }
+            .joinToString("").replace(Regex("""\s+"""), " ").trim()
+    }
+
+    fun find(artist0: String, title0: String, album0: String?, durationSec: Double?): Lyrics? {
+        val artist = plainText(artist0)
+        val title = plainText(title0)
+        val album = album0?.let { plainText(it) }?.ifEmpty { null }
         // Spotify-stijl opschonen: "Song - Remastered 2011", "Song (feat. X)", "A, B" of "A & B" als artiest
         val clean = title
             .replace(Regex("""\s+-\s+.*\b(remaster(ed)?|live|version|mix|edit|mono|stereo|radio|single|acoustic|demo|bonus)\b.*$""", RegexOption.IGNORE_CASE), "")
@@ -158,6 +178,18 @@ object LyricsApi {
         }
             ?: search("https://lrclib.net/api/search?artist_name=${enc(mainArtist)}&track_name=${enc(clean)}")
             ?: search("https://lrclib.net/api/search?q=${enc("$mainArtist $clean")}")
+            // Laatste poging: alleen op titel, en dan een treffer met (bijna) dezelfde duur en een gelijkende artiest
+            ?: tryNet {
+                fun key(x: String) = x.lowercase().replace(Regex("[^a-z0-9]"), "")
+                val arr = JSONArray(get("https://lrclib.net/api/search?track_name=${enc(clean)}"))
+                val list = (0 until arr.length()).map { arr.getJSONObject(it) }
+                val a = key(mainArtist)
+                list.firstOrNull { o ->
+                    val oa = key(o.optString("artistName"))
+                    (a.isNotEmpty() && (oa.contains(a) || a.contains(oa))) &&
+                        (durationSec == null || durationSec <= 0 || kotlin.math.abs(o.optDouble("duration", 0.0) - durationSec) < 3)
+                }?.let { parse(it) }
+            }
         // Alleen onthouden als LRCLIB echt antwoordde (bij een netwerkfout later opnieuw proberen)
         if (r != null || !netError) cache[key] = java.util.Optional.ofNullable(r)
         lastInfo = if (netError && r == null) "LRCLIB niet bereikbaar ($errMsg)" else "gezocht op: $mainArtist – $clean"
