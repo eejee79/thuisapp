@@ -2769,7 +2769,7 @@ class MainActivity : Activity() {
             styleGroupCard(i, if (usable.isEmpty()) null else onCount > 0)
         }
         updatingGroupSwitches = false
-        statusText.text = "Lang indrukken toont welke lampen onder een schakelaar vallen.\n" + haRouteLabel()
+        statusText.text = haRouteLabel()
     }
 
     /** Schuif: alle dimbare lampen van de groep op deze helderheid (zet ze ook aan). */
