@@ -1048,7 +1048,7 @@ class MainActivity : Activity() {
                 if (!isOn(rec)) { Toast.makeText(this, "De receiver staat uit", Toast.LENGTH_SHORT).show(); return@runOnUiThread }
                 val cur = attr(rec, "sound_mode_raw", "sound_mode").orEmpty().uppercase(NL)
                 val idx = SOUND_MODES.indexOfFirst { (_, names) -> names.any { it == cur || (it == "DOLBY ATMOS" && "ATMOS" in cur) } }
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("Geluidsmodus" + (attr(rec, "sound_mode_raw", "sound_mode")?.let { " · nu: $it" } ?: ""))
                     .setSingleChoiceItems(SOUND_MODES.map { it.first }.toTypedArray(), idx) { d, i ->
                         d.dismiss()
@@ -1133,6 +1133,33 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT))
             addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+    }
+
+    /**
+     * Gewone vensters (keuzelijsten, vragen, invulvensters) als onderblad: onderaan het scherm,
+     * met een streepje bovenaan, en omlaag te vegen om te sluiten, net als de andere bladen.
+     */
+    inner class SheetAlert(c: Context) : AlertDialog.Builder(c) {
+        private var cancelable = true
+        override fun setCancelable(cancelable: Boolean): AlertDialog.Builder { this.cancelable = cancelable; return super.setCancelable(cancelable) }
+        override fun create(): AlertDialog {
+            val d = super.create()
+            d.window?.let { w ->
+                w.setBackgroundDrawable(GradientDrawable().apply {
+                    setColor(0xFF1E1E1E.toInt())
+                    cornerRadii = floatArrayOf(dp(22).toFloat(), dp(22).toFloat(), dp(22).toFloat(), dp(22).toFloat(), 0f, 0f, 0f, 0f)
+                })
+                w.setGravity(Gravity.BOTTOM)
+                w.setLayout(sheetWidth(), ViewGroup.LayoutParams.WRAP_CONTENT)
+                if (cancelable) {
+                    (w.decorView as? android.widget.FrameLayout)?.addView(View(this@MainActivity).apply {
+                        background = GradientDrawable().apply { setColor(0xFF555555.toInt()); cornerRadius = dp(2).toFloat() }
+                    }, android.widget.FrameLayout.LayoutParams(dp(40), dp(4), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(8) })
+                    w.callback = DialogSwipe(d, w.callback)
+                }
+            }
+            return d
+        }
     }
 
     /** Dialoog/onderblad waarin de volumeknoppen van de telefoon gewoon de receiver blijven regelen. */
@@ -1343,7 +1370,7 @@ class MainActivity : Activity() {
         }
         box.addView(motion)
         val on = kioskOn()
-        AlertDialog.Builder(this).setTitle("Kioskmodus · ${if (on) "aan" else "uit"}").setView(box)
+        SheetAlert(this).setTitle("Kioskmodus · ${if (on) "aan" else "uit"}").setView(box)
             .setPositiveButton(if (on) "Instellingen opslaan" else "Aanzetten") { _, _ ->
                 prefs().edit().putBoolean("kiosk", true)
                     .putInt("kiosk_dim_mode", (dimGroup.checkedRadioButtonId - 100).coerceIn(0, 2))
@@ -1353,7 +1380,7 @@ class MainActivity : Activity() {
                 applyKioskWindow()
                 updateKioskMotion(true)
                 handler.removeCallbacks(kioskTick); handler.post(kioskTick)
-                if (!on) AlertDialog.Builder(this).setTitle("Nog één stap")
+                if (!on) SheetAlert(this).setTitle("Nog één stap")
                     .setMessage("Kies in het volgende scherm Thuisbasis als startscherm (standaard-app voor ‘Startscherm’).")
                     .setPositiveButton("Verder") { _, _ ->
                         runCatching { startActivity(Intent(android.provider.Settings.ACTION_HOME_SETTINGS)) }
@@ -1450,7 +1477,7 @@ class MainActivity : Activity() {
                     thread {
                         val r = runCatching { unifi.rateDiagnose() }
                         runOnUiThread {
-                            AlertDialog.Builder(this@MainActivity).setTitle("UniFi-snelheden (B/s)")
+                            SheetAlert(this@MainActivity).setTitle("UniFi-snelheden (B/s)")
                                 .setMessage(r.getOrElse { "Mislukt: ${it.message}" }).setPositiveButton("OK", null).show()
                         }
                     }
@@ -1540,7 +1567,7 @@ class MainActivity : Activity() {
         }
         val status = TextView(this).apply { textSize = 13f; setTextColor(0xFFB0B0B0.toInt()); setPadding(0, dp(8), 0, 0) }
         box.addView(status)
-        val d = AlertDialog.Builder(this).setTitle("Kodi-bibliotheek op NAS").setView(box)
+        val d = SheetAlert(this).setTitle("Kodi-bibliotheek op NAS").setView(box)
             .setPositiveButton("Opslaan en testen", null).setNegativeButton("Sluiten", null).show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             prefs().edit().putString("kodi_lib_url", h.text.toString().trim()).putString("kodi_lib_token", t.text.toString().trim()).apply()
@@ -1570,7 +1597,7 @@ class MainActivity : Activity() {
         val pw = field("Wachtwoord", "kodi_tv_pass", "", true)
         val status = TextView(this).apply { textSize = 13f; setTextColor(0xFFB0B0B0.toInt()); setPadding(0, dp(8), 0, 0) }
         box.addView(status)
-        val d = AlertDialog.Builder(this)
+        val d = SheetAlert(this)
             .setTitle("Kodi op TV+ woonkamer")
             .setView(box)
             .setPositiveButton("Opslaan en testen", null)
@@ -1605,7 +1632,7 @@ class MainActivity : Activity() {
         val h = field("Adres gateway, bijv. 192.168.50.1", "unifi_host", false)
         val u = field("Gebruikersnaam", "unifi_user", false)
         val p = field("Wachtwoord", "unifi_pass", true)
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("UniFi")
             .setView(box)
             .setPositiveButton("Opslaan") { _, _ ->
@@ -1758,7 +1785,7 @@ class MainActivity : Activity() {
         isClickable = true
         setOnClickListener {
             val up = c.uptimeS?.let { s -> if (s > 86_400) "${s / 86_400} d ${(s % 86_400) / 3600} u" else "${s / 3600} u ${(s % 3600) / 60} min" }
-            AlertDialog.Builder(this@MainActivity)
+            SheetAlert(this@MainActivity)
                 .setTitle(c.name)
                 .setMessage(listOfNotNull(
                     "IP: ${c.ip}", "MAC: ${c.mac}", c.vendor.takeIf { it.isNotBlank() }?.let { "Fabrikant: $it" },
@@ -1808,7 +1835,7 @@ class MainActivity : Activity() {
         val order = tabOrder()
         val hidden = hiddenTabs().toMutableSet()
         val checked = order.map { it.first !in hidden }.toBooleanArray()
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Tabbladen tonen")
             .setMultiChoiceItems(order.map { it.second }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
             .setPositiveButton("Opslaan") { _, _ ->
@@ -1957,7 +1984,7 @@ class MainActivity : Activity() {
         val b = if (twice) field("Pincode nog een keer") else null
         val msg = TextView(this).apply { setPadding(0, dp(8), 0, 0); setTextColor(0xFFFF8A80.toInt()) }
         box.addView(msg)
-        val d = AlertDialog.Builder(this).setTitle(title).setView(box)
+        val d = SheetAlert(this).setTitle(title).setView(box)
             .setPositiveButton("OK", null).setNegativeButton("Annuleren", null).show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val p = a.text.toString()
@@ -1990,7 +2017,7 @@ class MainActivity : Activity() {
 
     // ---- Overzetten via QR-code (zelfde versleuteling met pincode als het bestand) ----
     private fun qrTransfer() {
-        AlertDialog.Builder(this).setTitle("Overzetten naar ander toestel")
+        SheetAlert(this).setTitle("Overzetten naar ander toestel")
             .setItems(arrayOf(
                 "Versturen via wifi  (dit toestel heeft de instellingen)",
                 "Ontvangen via wifi  (dit is het nieuwe toestel)",
@@ -2043,7 +2070,7 @@ class MainActivity : Activity() {
             text = "Niet gevonden? Kies daar ‘Handmatig’ en vul in: ${localIp() ?: "?"}:${server.localPort}"
             textSize = 12f; setTextColor(0xFF777777.toInt()); setPadding(0, dp(10), 0, 0)
         })
-        AlertDialog.Builder(this).setTitle("Instellingen versturen").setView(box)
+        SheetAlert(this).setTitle("Instellingen versturen").setView(box)
             .setPositiveButton("Sluiten", null)
             .setOnDismissListener { runCatching { nsd.unregisterService(reg) }; runCatching { server.close() } }
             .show()
@@ -2096,11 +2123,11 @@ class MainActivity : Activity() {
         runCatching { nsd.discoverServices(LAN_TYPE, android.net.nsd.NsdManager.PROTOCOL_DNS_SD, disc) }
         val list = android.widget.ListView(this).apply { this.adapter = adapter }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(hintTv); addView(list) }
-        val d = AlertDialog.Builder(this).setTitle("Instellingen ontvangen").setView(box)
+        val d = SheetAlert(this).setTitle("Instellingen ontvangen").setView(box)
             .setNegativeButton("Annuleren", null)
             .setNeutralButton("Handmatig") { _, _ ->
                 val input = EditText(this).apply { hint = "IP-adres:poort (staat op het andere toestel)"; setSingleLine() }
-                AlertDialog.Builder(this).setTitle("Handmatig verbinden")
+                SheetAlert(this).setTitle("Handmatig verbinden")
                     .setView(LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)) })
                     .setPositiveButton("Verder") { _, _ ->
                         val t = input.text.toString().trim()
@@ -2135,7 +2162,7 @@ class MainActivity : Activity() {
         }
         val msg = TextView(this).apply { setTextColor(0xFFFF8A80.toInt()); setPadding(0, dp(8), 0, 0) }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0); addView(input); addView(msg) }
-        val d = AlertDialog.Builder(this).setTitle("Code van het andere toestel").setView(box)
+        val d = SheetAlert(this).setTitle("Code van het andere toestel").setView(box)
             .setPositiveButton("Ophalen", null).setNegativeButton("Annuleren", null).show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val code = input.text.toString().trim()
@@ -2179,7 +2206,7 @@ class MainActivity : Activity() {
                 val r = runCatching { val code = SettingsBackup.exportQr(prefs()); code to qrBitmap(code) }
                 runOnUiThread {
                     val (code, bmp) = r.getOrNull() ?: run {
-                        AlertDialog.Builder(this).setTitle("QR-code maken mislukt")
+                        SheetAlert(this).setTitle("QR-code maken mislukt")
                             .setMessage("Te veel gegevens voor één QR-code (${r.exceptionOrNull()?.message ?: ""}). Gebruik ‘Instellingen exporteren’ als bestand.")
                             .setPositiveButton("OK", null).show()
                         return@runOnUiThread
@@ -2195,7 +2222,7 @@ class MainActivity : Activity() {
                     })
                     val lp = window.attributes; val oldBright = lp.screenBrightness
                     window.attributes = lp.apply { screenBrightness = 1f }   // helderder scherm scant makkelijker
-                    AlertDialog.Builder(this).setTitle("Scan met het andere toestel").setView(ScrollView(this).apply { addView(box) })
+                    SheetAlert(this).setTitle("Scan met het andere toestel").setView(ScrollView(this).apply { addView(box) })
                         .setPositiveButton("Klaar", null)
                         .setNeutralButton("Als tekst delen") { _, _ ->
                             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, code) }, "Instellingencode delen"))
@@ -2213,7 +2240,7 @@ class MainActivity : Activity() {
         com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(this, opts).startScan()
             .addOnSuccessListener { b -> importSettingsCode(b.rawValue ?: "") }
             .addOnFailureListener { e ->
-                AlertDialog.Builder(this).setTitle("Scannen lukt niet")
+                SheetAlert(this).setTitle("Scannen lukt niet")
                     .setMessage("${e.message ?: "Onbekende fout"}\n\nProbeer het zo nog eens (de scanner wordt de eerste keer door Google Play gedownload), of kies ‘Code plakken’.")
                     .setPositiveButton("OK", null).show()
             }
@@ -2228,7 +2255,7 @@ class MainActivity : Activity() {
             maxLines = 4
         }
         val box = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)) }
-        AlertDialog.Builder(this).setTitle("Code plakken").setView(box)
+        SheetAlert(this).setTitle("Code plakken").setView(box)
             .setPositiveButton("Verder") { _, _ -> importSettingsCode(input.text.toString()) }
             .setNegativeButton("Annuleren", null).show()
     }
@@ -2244,13 +2271,13 @@ class MainActivity : Activity() {
                     if (r.isSuccess) {
                         Toast.makeText(this, "${r.getOrNull()} instellingen overgenomen", Toast.LENGTH_LONG).show()
                         recreate()
-                    } else AlertDialog.Builder(this).setTitle("Overzetten mislukt")
+                    } else SheetAlert(this).setTitle("Overzetten mislukt")
                         .setMessage(r.exceptionOrNull()?.message ?: "Onbekende fout").setPositiveButton("OK", null).show()
                 }
             }
         }
         if (SettingsBackup.needsPin(code)) pinDialog("Pincode van de QR-code", twice = false) { go(it) }
-        else AlertDialog.Builder(this).setTitle("Instellingen overnemen?")
+        else SheetAlert(this).setTitle("Instellingen overnemen?")
             .setMessage("De instellingen van het andere toestel komen in plaats van die op dit toestel.")
             .setPositiveButton("Overnemen") { _, _ -> go(null) }.setNegativeButton("Annuleren", null).show()
     }
@@ -2272,7 +2299,7 @@ class MainActivity : Activity() {
                 val text = pendingExport ?: return
                 pendingExport = null
                 val ok = runCatching { contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray()) } }.isSuccess
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle(if (ok) "Opgeslagen" else "Opslaan mislukt")
                     .setMessage(if (ok) "Stuur dit bestand naar het nieuwe toestel (WhatsApp, mail, Drive) en kies daar ⚙ → Instellingen importeren. Zonder de pincode is het onleesbaar."
                         else "Het bestand kon niet worden geschreven.")
@@ -2288,7 +2315,7 @@ class MainActivity : Activity() {
                             if (r.isSuccess) {
                                 Toast.makeText(this, "${r.getOrNull()} instellingen teruggezet", Toast.LENGTH_LONG).show()
                                 recreate()   // alles opnieuw opbouwen met de nieuwe instellingen
-                            } else AlertDialog.Builder(this).setTitle("Importeren mislukt")
+                            } else SheetAlert(this).setTitle("Importeren mislukt")
                                 .setMessage(r.exceptionOrNull()?.message ?: "Onbekende fout").setPositiveButton("OK", null).show()
                         }
                     }
@@ -2456,7 +2483,7 @@ class MainActivity : Activity() {
     private fun startUpdate(rel: Release) {
         // Android vraagt eenmalig toestemming om apps te installeren vanuit deze app
         if (!packageManager.canRequestPackageInstalls()) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Toestemming nodig")
                 .setMessage("Sta in het volgende scherm 'Deze bron toestaan' aan, ga terug en tik nogmaals op bijwerken.")
                 .setPositiveButton("Openen") { _, _ ->
@@ -2798,7 +2825,7 @@ class MainActivity : Activity() {
             }
             "• ${l.name} ($st)\n   ${l.id}"
         }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle(LIGHT_GROUPS[index].first)
             .setMessage(text)
             .setPositiveButton("OK", null)
@@ -3504,7 +3531,7 @@ class MainActivity : Activity() {
 
     private fun confirmPveAction(vmid: Int, action: String, label: String) {
         val info = vmInfo[vmid] ?: return
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("$label?")
             .setMessage("Weet je zeker dat je ${info.name} (${vmid}) wilt ${label.lowercase(NL)}?")
             .setPositiveButton(label) { _, _ -> runPveAction(vmid, info, action, label) }
@@ -3986,7 +4013,7 @@ class MainActivity : Activity() {
             textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(8), 0, 0)
         })
 
-        val b = AlertDialog.Builder(this)
+        val b = SheetAlert(this)
             .setTitle("Voorverwarmen inplannen")
             .setView(box)
             .setPositiveButton("Opslaan", null)
@@ -4181,7 +4208,7 @@ class MainActivity : Activity() {
             textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(10), 0, 0)
         })
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
-        val dlg = AlertDialog.Builder(this)
+        val dlg = SheetAlert(this)
             .setTitle("Vertrektijden in de auto")
             .setView(scroll)
             .setPositiveButton("Opslaan", null)
@@ -4609,7 +4636,7 @@ class MainActivity : Activity() {
         }
         val msg = TextView(this).apply { textSize = 13f; setTextColor(0xFFFF8A80.toInt()); setPadding(0, dp(6), 0, 0) }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0); addView(input); addView(msg) }
-        val d = AlertDialog.Builder(this).setTitle("Laadpalen zoeken bij…").setView(box)
+        val d = SheetAlert(this).setTitle("Laadpalen zoeken bij…").setView(box)
             .setPositiveButton("Zoeken", null).setNegativeButton("Annuleren", null).show()
         fun go() {
             val q = input.text.toString().trim()
@@ -4691,7 +4718,7 @@ class MainActivity : Activity() {
             setSingleLine()
             setPadding(dp(20), dp(14), dp(20), dp(14))
         }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Laadpalen in België")
             .setMessage("Voor België gebruikt de app Open Charge Map. Maak gratis een account op openchargemap.org, " +
                 "ga naar Mijn profiel → API-sleutels, maak een sleutel en plak hem hier. (Eenmalig; blijft op dit toestel.)")
@@ -4959,12 +4986,12 @@ class MainActivity : Activity() {
             }.getOrDefault(emptyList())
             runOnUiThread {
                 if (found.isEmpty()) {
-                    AlertDialog.Builder(this).setTitle("Geen laadschakelaar gevonden")
+                    SheetAlert(this).setTitle("Geen laadschakelaar gevonden")
                         .setMessage("In Home Assistant staat geen schakelaar van de Peblar-laadpaal. Staat de Peblar-integratie aan?")
                         .setPositiveButton("OK", null).show()
                     return@runOnUiThread
                 }
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("Welke schakelaar zet het laden aan/uit?")
                     .setItems(found.map { "${it.second}\n${it.first}" }.toTypedArray()) { _, i ->
                         prefs().edit().putString(KEY_CAR_SWITCH, found[i].first).putBoolean(KEY_CAR_SWITCH_MANUAL, true).apply()
@@ -5298,7 +5325,7 @@ class MainActivity : Activity() {
             setWifi(true)
             return
         }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("WiFi uitzetten?")
             .setMessage(
                 "Alle apparaten op WiFi (2,4 en 5 GHz) verliezen hun verbinding. " +
@@ -5331,7 +5358,7 @@ class MainActivity : Activity() {
             return
         }
         val labels = options.map { "Kanaal $it" }.toTypedArray()
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("WiFi-kanaal ${bands[i].label}")
             .setSingleChoiceItems(labels, options.indexOf(currentChannel[i])) { d, which ->
                 d.dismiss()
@@ -5348,7 +5375,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmFritzReboot() {
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Fritzbox herstarten?")
             .setMessage("Internet, WiFi en alles via de Fritzbox is ±2–3 minuten weg. Ook deze app verliest even de verbinding.")
             .setPositiveButton("Herstarten") { _, _ ->
@@ -5699,7 +5726,7 @@ class MainActivity : Activity() {
         chargeCard = DashCard("🚗  Škoda Elroq · laadlimiet")
         chargeSlider = DashSlider(chargeCard.addSeek(), chargeCard.big, { "${it.toInt()}%" }) { v ->
             // Eerst bevestigen: een per ongeluk aangeraakte schuif (bijv. tijdens scrollen) verandert zo niets
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Laadlimiet naar ${v.toInt()}%?")
                 .setPositiveButton("Ja, wijzigen") { _, _ ->
                     carLimitEntity?.let { haService("number", "set_value", JSONObject().put("entity_id", it).put("value", v)) }
@@ -5955,7 +5982,7 @@ class MainActivity : Activity() {
             return
         }
         val current = if (zoneUp) options.size else options.indexOfFirst { it.first == attrs?.optString("source") }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Bron kiezen")
             .setSingleChoiceItems((options.map { it.second } + "Boven (AUX-2)").toTypedArray(), current) { d, which ->
                 d.dismiss()
@@ -6285,7 +6312,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (m == null) {
                     dashStatus.text = ""
-                    AlertDialog.Builder(this)
+                    SheetAlert(this)
                         .setTitle("Stand van de kachel")
                         .setMessage("Home Assistant kent de stand (comfort / eco / antivorst) van deze kachel niet. " +
                             "Maak in Smart Life een Tap-to-Run-scène met in de naam 'Comfort' die de kachel op comfort zet; " +
@@ -6294,7 +6321,7 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 dashStatus.text = ""
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("Stand van de kachel" + (m.current?.let { " · nu: $it" } ?: ""))
                     .setItems(m.options.toTypedArray()) { _, i ->
                         val v = m.options[i]
@@ -6585,7 +6612,7 @@ class MainActivity : Activity() {
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             setPadding(dp(20), dp(14), dp(20), dp(14))
         }
-        val d = AlertDialog.Builder(this)
+        val d = SheetAlert(this)
             .setTitle("YouTube")
             .setView(input)
             .setPositiveButton("Zoeken op tv", null)
@@ -6636,7 +6663,7 @@ class MainActivity : Activity() {
             "⏹  Stoppen · TV+ woonkamer", "↻  Herstarten · TV+ woonkamer", "▶  Openen · TV+ woonkamer",
             "📁  Mappen bladeren",
         )
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Kodi")
             .setItems(items) { _, i ->
                 if (i == 6) { showKodiSheet(); return@setItems }
@@ -6922,7 +6949,7 @@ class MainActivity : Activity() {
                         mediaStatus.text = ""
                         val rooms = listOf((denon?.first ?: "WOONKAMER") to "Woonkamer (Denon)") + others
                         val last = rooms.indexOfFirst { it.first == prefs().getString("radio_room_id", "WOONKAMER") }.coerceAtLeast(0)
-                        AlertDialog.Builder(this)
+                        SheetAlert(this)
                             .setTitle("$name afspelen op")
                             .setSingleChoiceItems(rooms.map { it.second }.toTypedArray(), last) { d, i ->
                                 d.dismiss()
@@ -7013,7 +7040,7 @@ class MainActivity : Activity() {
     /** Films & series: per dienst wat populair is, plus zoeken. Tik = details en openen op de tv. */
     private fun showStreamBrowser() {
         if (prefs().getString(KEY_TMDB, "").isNullOrBlank()) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Films & series")
                 .setMessage("Hiervoor is een gratis sleutel van TMDB (themoviedb.org) nodig. Vul die in via ⚙ → API's → Films & series.")
                 .setPositiveButton("Naar instellingen") { _, _ -> showSettings(true); showSettingsPage(PAGE_TMDB) }
@@ -7366,7 +7393,7 @@ class MainActivity : Activity() {
                 adbAsk("dumpsys package $pkg | grep -iE 'Scheme:|Authority:|Path|SEARCH|VIEW' | sort -u | head -60")
             }.getOrElse { "Mislukt: ${it.message}" }
             runOnUiThread {
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle(pkg)
                     .setMessage(out.ifBlank { "Geen antwoord van de box (staat ADB aan?)" })
                     .setPositiveButton("OK", null)
@@ -7517,7 +7544,7 @@ class MainActivity : Activity() {
         val rk = field("API-sleutel (Settings → General)", "arr_radarr_key", true)
         val status = TextView(this).apply { setPadding(0, dp(10), 0, 0) }
         box.addView(status)
-        val d = AlertDialog.Builder(this)
+        val d = SheetAlert(this)
             .setTitle("Sonarr & Radarr")
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Opslaan en testen", null)
@@ -8327,12 +8354,12 @@ class MainActivity : Activity() {
             if (kind == "s") "Alles opnieuw zoeken" else "Opnieuw zoeken",
             "Verwijderen…",
         ).toTypedArray()
-        AlertDialog.Builder(this).setTitle(title).setItems(items) { _, w0 ->
+        SheetAlert(this).setTitle(title).setItems(items) { _, w0 ->
             // Films hebben geen afleveringskeuze: dan schuift alles één op
             val w = if (kind != "s" && w0 >= 1) w0 + 1 else w0
             when (w) {
                 0 -> save({ it.put("monitored", !monitored) }, if (monitored) "wordt niet meer gevolgd" else "wordt weer gevolgd")
-                1 -> AlertDialog.Builder(this).setTitle("Welke afleveringen volgen?")
+                1 -> SheetAlert(this).setTitle("Welke afleveringen volgen?")
                     .setItems(SONARR_MONITOR.map { it.second }.toTypedArray()) { _, p ->
                         val mon = SONARR_MONITOR[p].first
                         thread {
@@ -8351,7 +8378,7 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         if (profiles.isEmpty()) { mediaStatus.text = "$name: geen profielen"; return@runOnUiThread }
                         val cur = profiles.indexOfFirst { it.optInt("id") == o.optInt("qualityProfileId") }
-                        AlertDialog.Builder(this).setTitle("Kwaliteit voor $title")
+                        SheetAlert(this).setTitle("Kwaliteit voor $title")
                             .setSingleChoiceItems(profiles.map { it.optString("name") }.toTypedArray(), cur) { d, p ->
                                 d.dismiss()
                                 save({ it.put("qualityProfileId", profiles[p].optInt("id")) }, "kwaliteit nu ${profiles[p].optString("name")}")
@@ -8367,7 +8394,7 @@ class MainActivity : Activity() {
                 }
                 4 -> {
                     val opts = booleanArrayOf(true, false)
-                    AlertDialog.Builder(this).setTitle("$title verwijderen?")
+                    SheetAlert(this).setTitle("$title verwijderen?")
                         .setMultiChoiceItems(arrayOf("Lopende downloads stoppen en weggooien", "Ook de bestanden van de schijf verwijderen"), opts) { _, i, c -> opts[i] = c }
                         .setPositiveButton("Verwijderen") { _, _ ->
                             thread {
@@ -8565,7 +8592,7 @@ class MainActivity : Activity() {
                 if (profiles.isEmpty() || roots.isEmpty()) { mediaStatus.text = "$name: geen kwaliteitsprofiel of map ingesteld"; return@runOnUiThread }
                 val lastKey = "arr_profile_$kind"
                 var pick = profiles.indexOfFirst { it.optInt("id") == prefs().getInt(lastKey, -1) }.coerceAtLeast(0)
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("Kwaliteit voor ${o.optString("title")}")
                     .setSingleChoiceItems(profiles.map { it.optString("name") }.toTypedArray(), pick) { _, w -> pick = w }
                     .setPositiveButton(if (kind == "s") "Verder" else "Toevoegen en zoeken") { _, _ ->
@@ -8608,7 +8635,7 @@ class MainActivity : Activity() {
                             text = "Meteen zoeken naar wat er al is"; isChecked = true
                             setOnCheckedChangeListener { _, c -> search = c }
                         })
-                        AlertDialog.Builder(this)
+                        SheetAlert(this)
                             .setTitle("Welke afleveringen?")
                             .setView(ScrollView(this).apply { addView(box) })
                             .setPositiveButton("Toevoegen") { _, _ ->
@@ -8790,7 +8817,7 @@ class MainActivity : Activity() {
 
     private fun showKodiSheet() {
         if (!kodiConfigured()) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Kodi")
                 .setMessage(
                     "Zet in Kodi aan: Instellingen → Diensten → Bediening → \"Bediening via HTTP toestaan\" " +
@@ -8842,6 +8869,7 @@ class MainActivity : Activity() {
         }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            tag = NO_SWIPE   // letterbalk: slepen kiest een letter, niet het blad sluiten
             layoutParams = LinearLayout.LayoutParams(dp(28), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginStart = dp(4) }
             background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(14).toFloat() }
             letters.forEach { l ->
@@ -9106,7 +9134,7 @@ class MainActivity : Activity() {
                 addView(spin, LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(14) })
                 addView(stepText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             }
-            val pd = AlertDialog.Builder(this).setTitle(name).setView(pbox).setNegativeButton("Verbergen", null).show()
+            val pd = SheetAlert(this).setTitle(name).setView(pbox).setNegativeButton("Verbergen", null).show()
             fun step(t: String) = runOnUiThread { stepText.text = t; mediaStatus.text = t }
             thread { prepareWatching(if (kodiOnTv) "KPN Hangplek" else SOURCE_APPS) }   // tv + receiver klaarzetten
             thread {
@@ -9137,7 +9165,7 @@ class MainActivity : Activity() {
             }
         }
         if (e.resumeSec > 0 && !e.played) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle(e.label.substringBeforeLast('.'))
                 .setItems(arrayOf("Verder kijken vanaf ${fmtSec(e.resumeSec)}", "Vanaf het begin")) { _, i -> start(i == 0) }
                 .setNegativeButton("Annuleren", null)
@@ -9366,7 +9394,7 @@ class MainActivity : Activity() {
                             // Zoeken in de app staat voorlopig uit: gewoon op de tv zoeken
                             dialog.dismiss(); kodiSearchOnTv()
                         } else if (false) {
-                            AlertDialog.Builder(this)
+                            SheetAlert(this)
                                 .setTitle("Ondertitels zoeken")
                                 .setMessage("Om in de app te zoeken heb je een (gratis) OpenSubtitles.com-account en API-sleutel nodig. Vul die in via ⚙ → API's → Kodi.\n\nOf zoek nu op de tv met de afstandsbediening.")
                                 .setPositiveButton("Naar instellingen") { _, _ -> dialog.dismiss(); showSettings(true); showSettingsPage(PAGE_KODI) }
@@ -9455,11 +9483,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 mediaStatus.text = ""
                 if (options.isEmpty()) {
-                    AlertDialog.Builder(this).setTitle("Afspelen op").setMessage("Geen spelers gevonden.")
+                    SheetAlert(this).setTitle("Afspelen op").setMessage("Geen spelers gevonden.")
                         .setPositiveButton("OK", null).show()
                     return@runOnUiThread
                 }
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("Afspelen op")
                     .setItems(labels.toTypedArray()) { _, i ->
                         saveTarget(key, options[i])
@@ -9760,7 +9788,7 @@ class MainActivity : Activity() {
     /** Bladeren door de netwerkmap: mappen openen, op een nummer tikken speelt de map vanaf daar. */
     private fun showMusicSheet() {
         if ((prefs().getString(KEY_SMB_PASS, "") ?: "").isEmpty()) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Mijn muziek")
                 .setMessage("Vul eerst het wachtwoord van de netwerkmap in via ⚙ → API's → Muziek (netwerkmap).")
                 .setPositiveButton("Naar instellingen") { _, _ -> showSettings(true); showSettingsPage(PAGE_MUSIC) }
@@ -9814,6 +9842,7 @@ class MainActivity : Activity() {
         }
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            tag = NO_SWIPE   // letterbalk: slepen kiest een letter, niet het blad sluiten
             layoutParams = LinearLayout.LayoutParams(dp(28), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginStart = dp(4) }
             background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(14).toFloat() }
             letters.forEach { l ->
@@ -10058,7 +10087,7 @@ class MainActivity : Activity() {
 
     /** Oude manier: rechtstreeks casten vanaf de telefoon (niet meer standaard). */
     private fun chooseMusicTargetDirect(tracks: List<SmbMusic.Entry>, startAt: Int) {
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Afspelen op")
             .setItems(MUSIC_TARGETS.map { it.first }.toTypedArray()) { _, i ->
                 startMusicQueue(tracks, startAt, MUSIC_TARGETS[i].second, MUSIC_TARGETS[i].third)
@@ -10284,7 +10313,7 @@ class MainActivity : Activity() {
                 val labels = (if (phone != null) listOf("📱  Deze telefoon") else emptyList()) +
                     sorted.map { it.second + if (it.third == "playing") "  (speelt nu)" else "" }
                 val off = if (phone != null) 1 else 0
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("$label afspelen op")
                     .setItems(labels.toTypedArray()) { _, i ->
                         if (phone != null && i == 0) { phone(); return@setItems }
@@ -10417,7 +10446,7 @@ class MainActivity : Activity() {
 
     private fun showSpotifySheet() {
         if (!spotify.isLoggedIn()) {
-            AlertDialog.Builder(this)
+            SheetAlert(this)
                 .setTitle("Spotify")
                 .setMessage("Log eerst in bij Spotify via ⚙ → API's → Spotify.")
                 .setPositiveButton("Naar instellingen") { _, _ -> showSettings(true); showSettingsPage(PAGE_SPOTIFY) }
@@ -10720,7 +10749,7 @@ class MainActivity : Activity() {
                     .sortedBy { if (it.id == last) 0 else if (it.active) 1 else 2 }
                 val labels = listOf("📱  Deze telefoon") + sorted.map { it.name + if (it.active) "  (speelt nu)" else "" } +
                     maExtra.map { "${it.second}  (via Music Assistant)" }
-                AlertDialog.Builder(this)
+                SheetAlert(this)
                     .setTitle("${item.name} afspelen op")
                     .setItems(labels.toTypedArray()) { _, i ->
                         when {
@@ -10746,7 +10775,7 @@ class MainActivity : Activity() {
                 "\n\nDit apparaat laat zich niet op afstand bedienen door Spotify."
             else -> ""
         }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Afspelen op $device mislukt")
             .setMessage((msg ?: "Onbekende fout") + hint)
             .setPositiveButton("OK", null)
@@ -11087,7 +11116,7 @@ class MainActivity : Activity() {
 
     /** Hele songtekst in een scrollbaar venster. */
     private fun showLyricsText(title: String, text: String) {
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle(title)
             .setView(ScrollView(this).apply {
                 addView(TextView(this@MainActivity).apply {
@@ -11251,7 +11280,7 @@ class MainActivity : Activity() {
                 handler.postDelayed(this, 500)
             }
         }
-        dialog.setContentView(SwipeSheet(this, content, noIntercept = queueScroll,
+        dialog.setContentView(SwipeSheet(this, content, noIntercept = null,
             onUp = { if (!queueOpen) setQueue(true) },
             onDown = { if (queueOpen) setQueue(false) else dialog.dismiss() }))
         dialog.setOnKeyListener { _, _, event ->
@@ -11321,7 +11350,7 @@ class MainActivity : Activity() {
     // ---------- Alles uit ----------
 
     private fun confirmAllOff() {
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Alles uit?")
             .setMessage("Alle lampen, de tv en de receiver gaan uit. De GoogleTV-box en TV+ blijven aan.")
             .setPositiveButton("Alles uit") { _, _ -> allOff() }
@@ -11725,7 +11754,7 @@ class MainActivity : Activity() {
             val names = arrayOf("Nu (live)") + days.mapIndexed { i, c ->
                 when (i) { 0 -> "Vandaag"; 1 -> "Gisteren"; else -> dayFmt.format(c.time) }
             }
-            AlertDialog.Builder(this).setTitle("Terug naar nu, of terugkijken vanaf…").setItems(names) { _, which ->
+            SheetAlert(this).setTitle("Terug naar nu, of terugkijken vanaf…").setItems(names) { _, which ->
                 if (which == 0) { setAt(null); return@setItems }
                 val c = days[which - 1]
                 android.app.TimePickerDialog(this, { _, h, m ->
@@ -12681,7 +12710,7 @@ class MainActivity : Activity() {
                 handler.postDelayed(this, 1_000)
             }
         }
-        dialog.setContentView(SwipeSheet(this, content, noIntercept = queueScroll,
+        dialog.setContentView(SwipeSheet(this, content, noIntercept = null,
             onUp = { if (!queueOpen) setQueue(true) },
             onDown = { if (queueOpen) setQueue(false) else dialog.dismiss() }))
         dialog.setOnKeyListener { _, _, event ->
@@ -13101,7 +13130,7 @@ class MainActivity : Activity() {
                 setPadding(0, dp(6), 0, 0)
             })
         }
-        val dialog = AlertDialog.Builder(this)
+        val dialog = SheetAlert(this)
             .setTitle("Typen op de tv")
             .setView(box)
             .setPositiveButton("Zoeken") { _, _ -> sendTextToTv(input.text.toString(), enter = true, remote = remote) }
@@ -13135,7 +13164,7 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_NUMBER
             hint = "Kanaalnummer"
         }
-        AlertDialog.Builder(this)
+        SheetAlert(this)
             .setTitle("Kanaal kiezen")
             .setView(input)
             .setPositiveButton("Kijken") { _, _ ->
@@ -13600,6 +13629,81 @@ class MainActivity : Activity() {
     }
 }
 
+/** Tag voor een strook waarin slepen niet het blad mag bewegen (bijv. de letterbalk). */
+const val NO_SWIPE = "noSwipe"
+
+/**
+ * Hoort een veeg vanaf dit punt (schermcoördinaten) bij iets in het blad zelf? Dat is zo als een lijst of
+ * tekstvak onder de vinger nog die kant op kan scrollen, of als er een [NO_SWIPE]-strook ligt.
+ */
+fun swipeBlockedAt(root: View, rx: Float, ry: Float, down: Boolean): Boolean {
+    val loc = IntArray(2)
+    fun walk(v: View): Boolean {
+        if (v.visibility != View.VISIBLE || v.width == 0 || v.height == 0) return false
+        v.getLocationOnScreen(loc)
+        if (rx < loc[0] || rx > loc[0] + v.width || ry < loc[1] || ry > loc[1] + v.height) return false
+        if (v.tag == NO_SWIPE) return true
+        if (v.canScrollVertically(if (down) -1 else 1)) return true
+        if (v is android.view.ViewGroup) for (i in v.childCount - 1 downTo 0) if (walk(v.getChildAt(i))) return true
+        return false
+    }
+    return walk(root)
+}
+
+/**
+ * Omlaag vegen voor een gewoon venster (AlertDialog als onderblad): het venster schuift mee en sluit
+ * bij een flinke of snelle veeg. Lijsten in het venster scrollen eerst zelf.
+ */
+class DialogSwipe(private val dlg: Dialog, private val base: android.view.Window.Callback) : android.view.Window.Callback by base {
+    private val density = dlg.context.resources.displayMetrics.density
+    private val slop = android.view.ViewConfiguration.get(dlg.context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var tracking = false
+    private var dragging = false
+    private var velocity: android.view.VelocityTracker? = null
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val decor = dlg.window?.decorView ?: return base.dispatchTouchEvent(ev)
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX; downY = ev.rawY; dragging = false
+                val loc = IntArray(2); decor.getLocationOnScreen(loc)
+                // Alleen gebaren die in het venster beginnen (buiten tikken sluit zoals altijd)
+                tracking = downY >= loc[1] && downY <= loc[1] + decor.height
+                velocity?.recycle(); velocity = if (tracking) android.view.VelocityTracker.obtain().also { it.addMovement(ev) } else null
+            }
+            android.view.MotionEvent.ACTION_MOVE -> if (tracking) {
+                velocity?.addMovement(ev)
+                val dy = ev.rawY - downY
+                val dx = ev.rawX - downX
+                if (!dragging && kotlin.math.abs(dy) > slop && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                    if (dy > 0 && !swipeBlockedAt(decor, downX, downY, true)) {
+                        dragging = true
+                        val cancel = android.view.MotionEvent.obtain(ev).apply { action = android.view.MotionEvent.ACTION_CANCEL }
+                        base.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    } else tracking = false   // omhoog, of de lijst scrolt: niet ons gebaar
+                }
+                if (dragging) { decor.translationY = maxOf(0f, dy); return true }
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (dragging) {
+                velocity?.addMovement(ev)
+                velocity?.computeCurrentVelocity(1000)
+                val vy = velocity?.yVelocity ?: 0f
+                val dy = ev.rawY - downY
+                dragging = false; tracking = false
+                velocity?.recycle(); velocity = null
+                if (ev.actionMasked == android.view.MotionEvent.ACTION_UP && (dy > 90 * density || (dy > 24 * density && vy > 900 * density))) {
+                    decor.animate().translationY(decor.height.toFloat()).setDuration(120).withEndAction { dlg.cancel() }.start()
+                } else decor.animate().translationY(0f).setDuration(150).start()
+                return true
+            }
+        }
+        return base.dispatchTouchEvent(ev)
+    }
+}
+
 /**
  * Onderblad dat je kunt vegen: omhoog = [onUp], omlaag = [onDown]. Tijdens omlaag vegen schuift het mee.
  * Het vegen wordt hier vóór de knoppen en de scroll-lijst afgehandeld (dispatchTouchEvent), zodat een
@@ -13616,6 +13720,8 @@ class SwipeSheet(
     private val density = ctx.resources.displayMetrics.density
     private var downX = 0f
     private var downY = 0f
+    private var downRawX = 0f
+    private var downRawY = 0f
     private var dragging = false
     private var blocked = false     // dit gebaar hoort bij de lijst/knoppen, niet bij het vegen
     private var velocity: android.view.VelocityTracker? = null
@@ -13678,6 +13784,7 @@ class SwipeSheet(
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 downX = ev.x; downY = ev.y; dragging = false
+                downRawX = ev.rawX; downRawY = ev.rawY
                 blocked = inNoIntercept(ev.x, ev.y)
                 velocity?.recycle(); velocity = android.view.VelocityTracker.obtain()
                 velocity?.addMovement(ev)
@@ -13690,8 +13797,8 @@ class SwipeSheet(
                 val dx = ev.x - downX
                 if (!dragging && !blocked && kotlin.math.abs(dy) > slop && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
                     val down = dy > 0
-                    val sc = scroller ?: findVScroll(content)
-                    val ok = if (down) sc?.canScrollVertically(-1) != true else canSwipeUp
+                    // Alleen de lijst waar je vinger op staat telt: kan die nog die kant op scrollen, dan scrolt de lijst
+                    val ok = (down || canSwipeUp) && !swipeBlockedAt(content, downRawX, downRawY, down)
                     if (ok) {
                         dragging = true
                         // Knoppen/lijst laten weten dat dit gebaar niet voor hen is
