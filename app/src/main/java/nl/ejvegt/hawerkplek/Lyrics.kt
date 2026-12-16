@@ -20,6 +20,8 @@ object LyricsApi {
 
     private val cache = ConcurrentHashMap<String, java.util.Optional<Lyrics>>()
     private class NotFound : java.io.IOException("niet gevonden")
+    /** Laatste zoekopdracht en wat er misging, om te tonen als er niets gevonden is. */
+    @Volatile var lastInfo: String = ""
 
     private fun get(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -135,10 +137,11 @@ object LyricsApi {
             .trim()
         val mainArtist = artist.split(Regex(""",|&| feat\.? | ft\. | x | and """, RegexOption.IGNORE_CASE)).first().trim().ifEmpty { artist }
         val key = "${mainArtist.lowercase()}|${clean.lowercase()}"
-        cache[key]?.let { return if (it.isPresent) it.get() else null }
+        cache[key]?.let { lastInfo = "gezocht op: $mainArtist – $clean"; return if (it.isPresent) it.get() else null }
         fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
         var netError = false
-        fun <T> tryNet(f: () -> T?): T? = try { f() } catch (e: NotFound) { null } catch (e: Exception) { netError = true; null }
+        var errMsg: String? = null
+        fun <T> tryNet(f: () -> T?): T? = try { f() } catch (e: NotFound) { null } catch (e: Exception) { netError = true; errMsg = e.message ?: e.javaClass.simpleName; null }
         fun search(url: String): Lyrics? = tryNet {
             val arr = JSONArray(get(url))
             val list = (0 until arr.length()).map { arr.getJSONObject(it) }
@@ -157,6 +160,7 @@ object LyricsApi {
             ?: search("https://lrclib.net/api/search?q=${enc("$mainArtist $clean")}")
         // Alleen onthouden als LRCLIB echt antwoordde (bij een netwerkfout later opnieuw proberen)
         if (r != null || !netError) cache[key] = java.util.Optional.ofNullable(r)
+        lastInfo = if (netError && r == null) "LRCLIB niet bereikbaar ($errMsg)" else "gezocht op: $mainArtist – $clean"
         return r
     }
 }
@@ -216,7 +220,15 @@ class LyricsBar(ctx: Context, private val accent: Int, private val onShowAll: (S
             post {
                 if (key != k) return@post
                 lyrics = l
-                if (l == null) { retryAt = System.currentTimeMillis() + 30_000; return@post }
+                if (l == null) {
+                    retryAt = System.currentTimeMillis() + 30_000
+                    visibility = VISIBLE
+                    prev.text = ""; next.text = ""
+                    cur.text = "Geen songtekst gevonden"
+                    cur.setTextColor(0xFF8A8A8A.toInt())
+                    next.text = LyricsApi.lastInfo
+                    return@post
+                }
                 visibility = VISIBLE
                 if (l.lines.isEmpty()) {
                     prev.text = ""; next.text = ""

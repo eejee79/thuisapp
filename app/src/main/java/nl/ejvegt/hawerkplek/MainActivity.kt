@@ -10930,11 +10930,11 @@ class MainActivity : Activity() {
      * 1. een .lrc (of .txt) met dezelfde naam naast het nummer, 2. tekst in het bestand zelf (tags),
      * 3. online (LRCLIB) op de tags, of anders op de bestandsnaam ("Artiest - Titel").
      */
-    private fun smbLyrics(e: SmbMusic.Entry, durSec: Double?): LyricsApi.Lyrics? {
-        smbConfigure()
+    private fun smbLyrics(e: SmbMusic.Entry, durSec: Double?, hintArtist: String? = null, hintTitle: String? = null, hintAlbum: String? = null): LyricsApi.Lyrics? {
+        runCatching { smbConfigure() }
         val stem = e.path.substringBeforeLast('.')
         for (ext in listOf(".lrc", ".LRC", ".txt")) {
-            smb.readSmall(stem + ext, 400_000)?.let { bytes ->
+            runCatching { smb.readSmall(stem + ext, 400_000) }.getOrNull()?.let { bytes ->
                 val txt = String(bytes, Charsets.UTF_8).let { if ('\uFFFD' in it) String(bytes, Charsets.ISO_8859_1) else it }.removePrefix("\uFEFF")
                 LyricsApi.parseLrc(txt)?.let { return it }
             }
@@ -10953,8 +10953,9 @@ class MainActivity : Activity() {
             LyricsApi.embedded(head)?.let { LyricsApi.parseLrc(it) }
         }.getOrNull()?.let { return it }
         val tg = tagCache[e.path]
-        var artist = tg?.artist
-        var title = tg?.title
+        // Wat de speler zelf meldt (Music Assistant leest de tags) gaat voor de bestandsnaam
+        var artist = tg?.artist ?: hintArtist?.ifBlank { null }
+        var title = tg?.title ?: hintTitle?.ifBlank { null }
         if (artist == null || title == null) {
             // "01 - Artiest - Titel" of "Artiest - Titel"; anders de map als artiest
             val parts = e.name.substringBeforeLast('.').replace(Regex("""^\d{1,3}[.\s_-]+"""), "").split(" - ").map { it.trim() }.filter { it.isNotEmpty() }
@@ -10965,7 +10966,7 @@ class MainActivity : Activity() {
             }
         }
         if (artist.isNullOrBlank() || title.isNullOrBlank()) return null
-        return LyricsApi.find(artist, title, tg?.album, durSec)
+        return LyricsApi.find(artist, title, tg?.album ?: hintAlbum, durSec)
     }
 
     /** Gevonden hoesjes per map en per album (null = gezocht, niets gevonden). */
@@ -12781,8 +12782,9 @@ class MainActivity : Activity() {
                                 stem.contains(ttl) || (tagCache[en.path]?.title?.lowercase(NL) == ttl)
                             } else null
                             val mDur = a.optDouble("media_duration", 0.0).takeIf { !it.isNaN() && it > 0 }
-                            if (smbEntry != null) lyricsBar.loadWith("smb:" + smbEntry.path) {
-                                smbLyrics(smbEntry, mDur) ?: LyricsApi.find(attr(st, "media_artist") ?: "", attr(st, "media_title") ?: "", attr(st, "media_album_name"), mDur)
+                            if (smbEntry != null) {
+                                val ha = attr(st, "media_artist"); val ht = attr(st, "media_title"); val hal = attr(st, "media_album_name")
+                                lyricsBar.loadWith("smb:" + smbEntry.path) { smbLyrics(smbEntry, mDur, ha, ht, hal) }
                             }
                             else lyricsBar.load(attr(st, "media_artist"), attr(st, "media_title"), attr(st, "media_album_name"), mDur)
                             artist.text = joinNonEmpty(attr(st, "media_artist"), attr(st, "media_album_name"))
