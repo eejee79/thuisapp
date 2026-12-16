@@ -331,6 +331,24 @@ class SpotifyApi(private val context: Context) {
         }
     }
 
+    data class NowPlaying(val title: String, val artist: String, val album: String, val image: String?,
+                          val playing: Boolean, val posSec: Double, val durSec: Double)
+
+    /** Wat er nu speelt, rechtstreeks van Spotify (sneller dan Home Assistant). Null = niets. */
+    fun nowPlaying(): NowPlaying? {
+        val txt = call("GET", "/me/player/currently-playing?additional_types=episode")
+        if (txt.isBlank()) return null
+        val o = JSONObject(txt)
+        val item = o.optJSONObject("item") ?: return null
+        val album = item.optJSONObject("album")
+        val artist = item.optJSONArray("artists")?.let { a -> (0 until a.length()).joinToString(", ") { a.getJSONObject(it).optString("name") } }
+            ?: item.optJSONObject("show")?.optString("name").orEmpty()
+        // Grootste hoes (de speler toont hem groot)
+        val image = (album?.optJSONArray("images") ?: item.optJSONArray("images"))?.optJSONObject(0)?.optString("url")?.ifEmpty { null }
+        return NowPlaying(item.optString("name"), artist, album?.optString("name").orEmpty(), image,
+            o.optBoolean("is_playing"), o.optLong("progress_ms") / 1000.0, item.optLong("duration_ms") / 1000.0)
+    }
+
     /** Naar het volgende nummer (in de wachtrij). */
     fun next() { call("POST", "/me/player/next") }
 

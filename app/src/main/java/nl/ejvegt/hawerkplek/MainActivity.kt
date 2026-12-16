@@ -9540,6 +9540,40 @@ class MainActivity : Activity() {
      * Mini-speler onderin een bladerscherm: wat er op de gekozen speler speelt, met ⏯ en ⏭.
      * Tik erop voor de volledige bediening.
      */
+    /**
+     * Status van een speler. Voor Spotify ververst Home Assistant maar eens per ±30 s; daarom vragen we het
+     * dan rechtstreeks aan Spotify als HA verouderd lijkt (nummer zou al afgelopen moeten zijn), vlak na een
+     * knop (volgende/pauze) en verder hooguit eens per 10 s. Geeft een HA-achtige status terug.
+     */
+    @Volatile private var spForceUntil = 0L
+    @Volatile private var spLastCheck = 0L
+    @Volatile private var spCache: Pair<Long, JSONObject?>? = null
+    private fun playerState(ent: String): JSONObject? {
+        val ha = stateOf(ent)
+        if (ent != SPOTIFY || !spotify.isLoggedIn() || spotify.blockedFor() > 0) return ha
+        val now = System.currentTimeMillis()
+        spCache?.let { (t, o) -> if (now - t < 2_000) return o ?: ha }
+        val a = ha?.optJSONObject("attributes")
+        val dur = a?.optDouble("media_duration", 0.0)?.takeIf { !it.isNaN() } ?: 0.0
+        var pos = a?.optDouble("media_position", 0.0)?.takeIf { !it.isNaN() } ?: 0.0
+        if (ha?.optString("state") == "playing") runCatching {
+            pos += (now - OffsetDateTime.parse(a!!.optString("media_position_updated_at")).toInstant().toEpochMilli()) / 1000.0
+        }
+        val stale = ha?.optString("state") == "playing" && dur > 0 && pos >= dur - 1.5
+        if (!stale && now > spForceUntil && now - spLastCheck < 10_000) return ha
+        spLastCheck = now
+        val np = runCatching { spotify.nowPlaying() }.getOrNull() ?: return ha
+        val o = JSONObject().put("entity_id", ent).put("state", if (np.playing) "playing" else "paused")
+            .put("attributes", JSONObject()
+                .put("media_title", np.title).put("media_artist", np.artist).put("media_album_name", np.album)
+                .put("media_duration", np.durSec).put("media_position", np.posSec)
+                .put("media_position_updated_at", Instant.ofEpochMilli(now).toString())
+                .apply { np.image?.let { put("entity_picture", it) } }
+                .put("friendly_name", a?.optString("friendly_name") ?: "Spotify"))
+        spCache = now to o
+        return o
+    }
+
     private fun miniPlayer(dialog: Dialog, key: String, accent: Int): View {
         val title = TextView(this).apply {
             textSize = 14f
@@ -9636,7 +9670,8 @@ class MainActivity : Activity() {
                 if (service == "media_play_pause") toggleLocal()
                 else if (localIndex + 1 < localQueue.size) playLocalAt(localIndex + 1)
             } else thread { quietService("media_player/$service", JSONObject().put("entity_id", e)) }
-            lastFetch = System.currentTimeMillis() - 2_300   // zo meteen opnieuw ophalen
+            spForceUntil = System.currentTimeMillis() + 8_000; spCache = null
+            lastFetch = System.currentTimeMillis() - 1_500   // zo meteen opnieuw ophalen
         }
         playBtn.setOnClickListener { playing = !playing; render(); svc("media_play_pause") }
         nextBtn.setOnClickListener { svc("media_next_track") }
@@ -9672,7 +9707,7 @@ class MainActivity : Activity() {
                     "sp", "phone" -> SPOTIFY
                     else -> null
                 } ?: run { runOnUiThread { box.visibility = View.GONE }; return@thread }
-                val st = stateOf(ent)
+                val st = playerState(ent)
                 val a = st?.optJSONObject("attributes")
                 val s = st?.optString("state")
                 val active = s == "playing" || s == "paused"
@@ -12385,6 +12420,7 @@ class MainActivity : Activity() {
         fun call(service: String, extra: JSONObject.() -> Unit = {}) {
             thread {
                 quietService("media_player/$service", JSONObject().put("entity_id", entity).apply(extra))
+                spForceUntil = System.currentTimeMillis() + 8_000; spCache = null
                 Thread.sleep(700)
                 runOnUiThread { lastFetch = 0 }
             }
@@ -12637,6 +12673,7 @@ class MainActivity : Activity() {
                                         if (k < i) Thread.sleep(400)
                                     }
                                 }
+                                spForceUntil = System.currentTimeMillis() + 8_000; spCache = null
                                 Thread.sleep(1_200)
                                 runOnUiThread {
                                     lastFetch = 0
@@ -12669,7 +12706,7 @@ class MainActivity : Activity() {
                 if (now - lastFetch > 4_000) {
                     lastFetch = now
                     thread {
-                        val st = stateOf(entity) ?: return@thread
+                        val st = playerState(entity) ?: return@thread
                         val a = st.optJSONObject("attributes") ?: JSONObject()
                         var p = a.optDouble("media_position", 0.0)
                         val isPl = st.optString("state") == "playing"
