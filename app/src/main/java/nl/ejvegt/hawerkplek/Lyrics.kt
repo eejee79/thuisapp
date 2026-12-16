@@ -40,6 +40,90 @@ object LyricsApi {
         return Lyrics(lines, plain)
     }
 
+    /** Tekst uit een .lrc-bestand of een tag: met [mm:ss.xx]-tijden = meelopend, anders gewone tekst. */
+    fun parseLrc(text: String): Lyrics? {
+        val clean = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (clean.isEmpty()) return null
+        val stamp = Regex("""\[(\d+):(\d+(?:[.:]\d+)?)]""")
+        val lines = ArrayList<Pair<Double, String>>()
+        val plain = StringBuilder()
+        for (raw in clean.lines()) {
+            val l = raw.trim()
+            if (Regex("""^\[[a-zA-Z]+:.*]$""").matches(l)) continue   // [ar:...], [ti:...], [length:...]
+            val stamps = stamp.findAll(l).toList()
+            val textPart = l.replace(stamp, "").trim()
+            if (stamps.isNotEmpty() && l.startsWith("[")) {
+                stamps.forEach { m -> lines.add((m.groupValues[1].toInt() * 60 + m.groupValues[2].replace(':', '.').toDouble()) to textPart) }
+            }
+            plain.append(textPart).append('\n')
+        }
+        lines.sortBy { it.first }
+        val p = plain.toString().trim().ifEmpty { null }
+        if (lines.isEmpty() && p == null) return null
+        return Lyrics(lines, p)
+    }
+
+    /**
+     * Songtekst die in het muziekbestand zelf zit, uit het begin van het bestand:
+     * MP3 (ID3v2 USLT), FLAC/OGG (Vorbis-tag LYRICS/UNSYNCEDLYRICS) en M4A (©lyr).
+     */
+    fun embedded(b: ByteArray): String? = runCatching { id3(b) ?: vorbis(b) ?: mp4(b) }.getOrNull()?.trim()?.ifEmpty { null }
+
+    private fun id3(b: ByteArray): String? {
+        if (b.size < 10 || b[0] != 'I'.code.toByte() || b[1] != 'D'.code.toByte() || b[2] != '3'.code.toByte()) return null
+        val ver = b[3].toInt()
+        fun syncsafe(i: Int) = ((b[i].toInt() and 0x7F) shl 21) or ((b[i + 1].toInt() and 0x7F) shl 14) or ((b[i + 2].toInt() and 0x7F) shl 7) or (b[i + 3].toInt() and 0x7F)
+        fun be(i: Int) = ((b[i].toInt() and 0xFF) shl 24) or ((b[i + 1].toInt() and 0xFF) shl 16) or ((b[i + 2].toInt() and 0xFF) shl 8) or (b[i + 3].toInt() and 0xFF)
+        val end = minOf(b.size, 10 + syncsafe(6))
+        var p = 10
+        if ((b[5].toInt() and 0x40) != 0 && ver >= 3) p += if (ver == 4) syncsafe(10) else be(10) + 4   // extended header
+        while (p + 10 <= end) {
+            val id = String(b, p, 4, Charsets.ISO_8859_1)
+            if (id[0] == '\u0000') break
+            val size = if (ver == 4) syncsafe(p + 4) else be(p + 4)
+            if (size <= 0 || p + 10 + size > end) break
+            if (id == "USLT") {
+                val f = b.copyOfRange(p + 10, p + 10 + size)
+                val enc = f[0].toInt()
+                // encoding(1) + taal(3) + beschrijving (eindigt op 0 of 00 00) + tekst
+                var i = 4
+                if (enc == 1 || enc == 2) { while (i + 1 < f.size && !(f[i].toInt() == 0 && f[i + 1].toInt() == 0)) i += 2; i += 2 }
+                else { while (i < f.size && f[i].toInt() != 0) i++; i++ }
+                val cs = when (enc) { 1 -> Charsets.UTF_16; 2 -> Charsets.UTF_16BE; 3 -> Charsets.UTF_8; else -> Charsets.ISO_8859_1 }
+                if (i < f.size) return String(f, i, f.size - i, cs).trimEnd('\u0000')
+            }
+            p += 10 + size
+        }
+        return null
+    }
+
+    private fun vorbis(b: ByteArray): String? {
+        // Zoek "LYRICS=" (of UNSYNCEDLYRICS=) als Vorbis-commentaar: 4 bytes lengte (little endian) ervoor
+        val s = String(b, Charsets.ISO_8859_1)
+        for (key in listOf("LYRICS=", "UNSYNCEDLYRICS=", "SYNCEDLYRICS=", "lyrics=", "Lyrics=", "unsyncedlyrics=")) {
+            var i = s.indexOf(key)
+            while (i >= 4) {
+                val len = (b[i - 4].toInt() and 0xFF) or ((b[i - 3].toInt() and 0xFF) shl 8) or ((b[i - 2].toInt() and 0xFF) shl 16) or ((b[i - 1].toInt() and 0xFF) shl 24)
+                if (len > key.length && i + len <= b.size) return String(b, i + key.length, len - key.length, Charsets.UTF_8)
+                i = s.indexOf(key, i + 1)
+            }
+        }
+        return null
+    }
+
+    private fun mp4(b: ByteArray): String? {
+        val s = String(b, Charsets.ISO_8859_1)
+        val i = s.indexOf("\u00A9lyr")
+        if (i < 0) return null
+        val d = s.indexOf("data", i)
+        if (d < 4 || d > i + 16) return null
+        val len = ((b[d - 4].toInt() and 0xFF) shl 24) or ((b[d - 3].toInt() and 0xFF) shl 16) or ((b[d - 2].toInt() and 0xFF) shl 8) or (b[d - 1].toInt() and 0xFF)
+        val start = d + 12
+        val n = len - 16
+        if (n <= 0 || start + n > b.size) return null
+        return String(b, start, n, Charsets.UTF_8)
+    }
+
     /** Zoekt de tekst; null = niets gevonden. Blokkeert (aanroepen in een achtergrondthread). */
     fun find(artist: String, title: String, album: String?, durationSec: Double?): Lyrics? {
         // Spotify-stijl opschonen: "Song - Remastered 2011", "Song (feat. X)", "A, B" of "A & B" als artiest
@@ -110,14 +194,18 @@ class LyricsBar(ctx: Context, private val accent: Int, private val onShowAll: (S
     /** Nieuw nummer: tekst opzoeken (alleen als het een ander nummer is). */
     fun load(artist: String?, title: String?, album: String?, duration: Double?) {
         if (artist.isNullOrBlank() || title.isNullOrBlank()) { key = ""; lyrics = null; visibility = GONE; return }
-        val k = "$artist|$title"
+        loadWith("$artist|$title") { LyricsApi.find(artist, title, album, duration) }
+    }
+
+    /** Nieuw nummer met een eigen zoekfunctie (bijv. .lrc of tekst in het bestand). [k] = welk nummer. */
+    fun loadWith(k: String, finder: () -> LyricsApi.Lyrics?) {
         if (k == key) return
         key = k
         lyrics = null
         visibility = GONE
         shownIdx = -2
         thread {
-            val l = LyricsApi.find(artist, title, album, duration)
+            val l = runCatching { finder() }.getOrNull()
             post {
                 if (key != k) return@post
                 lyrics = l

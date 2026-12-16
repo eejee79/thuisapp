@@ -10925,6 +10925,49 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Songtekst bij een eigen nummer op de netwerkmap, in deze volgorde:
+     * 1. een .lrc (of .txt) met dezelfde naam naast het nummer, 2. tekst in het bestand zelf (tags),
+     * 3. online (LRCLIB) op de tags, of anders op de bestandsnaam ("Artiest - Titel").
+     */
+    private fun smbLyrics(e: SmbMusic.Entry, durSec: Double?): LyricsApi.Lyrics? {
+        smbConfigure()
+        val stem = e.path.substringBeforeLast('.')
+        for (ext in listOf(".lrc", ".LRC", ".txt")) {
+            smb.readSmall(stem + ext, 400_000)?.let { bytes ->
+                val txt = String(bytes, Charsets.UTF_8).let { if ('\uFFFD' in it) String(bytes, Charsets.ISO_8859_1) else it }.removePrefix("\uFEFF")
+                LyricsApi.parseLrc(txt)?.let { return it }
+            }
+        }
+        // Begin van het bestand (tags staan vooraan) via de eigen doorgeefserver
+        runCatching {
+            val c = URL(smb.urlFor(e.path)).openConnection() as HttpURLConnection
+            c.connectTimeout = 5_000; c.readTimeout = 10_000
+            c.setRequestProperty("Range", "bytes=0-1499999")
+            val head = c.inputStream.use { ins ->
+                val buf = java.io.ByteArrayOutputStream()
+                val tmp = ByteArray(65_536)
+                while (buf.size() < 1_500_000) { val n = ins.read(tmp); if (n < 0) break; buf.write(tmp, 0, n) }
+                buf.toByteArray()
+            }
+            LyricsApi.embedded(head)?.let { LyricsApi.parseLrc(it) }
+        }.getOrNull()?.let { return it }
+        val tg = tagCache[e.path]
+        var artist = tg?.artist
+        var title = tg?.title
+        if (artist == null || title == null) {
+            // "01 - Artiest - Titel" of "Artiest - Titel"; anders de map als artiest
+            val parts = e.name.substringBeforeLast('.').replace(Regex("""^\d{1,3}[.\s_-]+"""), "").split(" - ").map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size >= 2) { artist = artist ?: parts[parts.size - 2]; title = title ?: parts.last() }
+            else {
+                title = title ?: parts.firstOrNull()
+                artist = artist ?: e.path.substringBeforeLast('\\', "").split('\\').filter { it.isNotEmpty() }.let { d -> d.getOrNull(d.size - 2) ?: d.lastOrNull() }
+            }
+        }
+        if (artist.isNullOrBlank() || title.isNullOrBlank()) return null
+        return LyricsApi.find(artist, title, tg?.album, durSec)
+    }
+
     /** Gevonden hoesjes per map en per album (null = gezocht, niets gevonden). */
     private val coverCache = ConcurrentHashMap<String, java.util.Optional<android.graphics.Bitmap>>()
 
@@ -11309,7 +11352,11 @@ class MainActivity : Activity() {
                 val p = runCatching { lp?.currentPosition ?: 0 }.getOrDefault(0)
                 val d = runCatching { lp?.duration ?: 0 }.getOrDefault(0)
                 if (!dragging && d > 0) { bar.progress = (p.toLong() * 1000 / d).toInt(); pos.text = fmtSec(p / 1000.0) }
-                e?.let { tagCache[it.path] }?.let { tg -> lyricsBar.load(tg.artist, tg.title, tg.album, if (d > 0) d / 1000.0 else null) }
+                // Songtekst: .lrc naast het nummer, tekst in het bestand, of online (zodra de tags gelezen zijn)
+                if (e != null && tagCache.containsKey(e.path)) {
+                    val ds = if (d > 0) d / 1000.0 else null
+                    lyricsBar.loadWith("smb:" + e.path) { smbLyrics(e, ds) }
+                }
                 lyricsBar.update(p / 1000.0)
                 dur.text = if (d > 0) fmtSec(d / 1000.0) else ""
                 playBtn.text = if (runCatching { lp?.isPlaying == true }.getOrDefault(false)) "❚❚" else "▶\uFE0E"
@@ -12726,8 +12773,18 @@ class MainActivity : Activity() {
                             curAlbumName = attr(st, "media_album_name")
                             curArtistName = attr(st, "media_artist")
                             if (changed && queueOpen) loadQueue()
-                            lyricsBar.load(attr(st, "media_artist"), attr(st, "media_title"), attr(st, "media_album_name"),
-                                a.optDouble("media_duration", 0.0).takeIf { !it.isNaN() })
+                            // Eigen map van de netwerkmap op deze speler: songtekst van het bestand zelf (.lrc/tags), anders online
+                            val mf = maFolder
+                            val ttl = attr(st, "media_title")?.lowercase(NL)
+                            val smbEntry = if (mf != null && mf.first == entity && !ttl.isNullOrEmpty()) mf.third.firstOrNull { en ->
+                                val stem = en.name.substringBeforeLast('.').lowercase(NL)
+                                stem.contains(ttl) || (tagCache[en.path]?.title?.lowercase(NL) == ttl)
+                            } else null
+                            val mDur = a.optDouble("media_duration", 0.0).takeIf { !it.isNaN() && it > 0 }
+                            if (smbEntry != null) lyricsBar.loadWith("smb:" + smbEntry.path) {
+                                smbLyrics(smbEntry, mDur) ?: LyricsApi.find(attr(st, "media_artist") ?: "", attr(st, "media_title") ?: "", attr(st, "media_album_name"), mDur)
+                            }
+                            else lyricsBar.load(attr(st, "media_artist"), attr(st, "media_title"), attr(st, "media_album_name"), mDur)
                             artist.text = joinNonEmpty(attr(st, "media_artist"), attr(st, "media_album_name"))
                             playing = isPl
                             curDur = a.optDouble("media_duration", 0.0).takeIf { !it.isNaN() } ?: 0.0
