@@ -4995,7 +4995,7 @@ class MainActivity : Activity() {
                     .setTitle("Welke schakelaar zet het laden aan/uit?")
                     .setItems(found.map { "${it.second}\n${it.first}" }.toTypedArray()) { _, i ->
                         prefs().edit().putString(KEY_CAR_SWITCH, found[i].first).putBoolean(KEY_CAR_SWITCH_MANUAL, true).apply()
-                        carSwitchLabel.text = "Laadschakelaar: ${found[i].first}  (tik om te wijzigen)"
+                        carSwitchLabel.visibility = View.GONE
                         onChosen(found[i].first)
                     }
                     .setNegativeButton("Annuleren", null)
@@ -5093,7 +5093,9 @@ class MainActivity : Activity() {
                     endTxt.takeIf { charging },
                     swState?.optString("state")?.let { if (it == "on") "laden toegestaan" else "laden uit" },
                 ).joinToString("  ·  ")
-                carSwitchLabel.text = if (sw != null) "Laadschakelaar: $sw  (tik om te wijzigen)" else "Laadschakelaar kiezen…"
+                // Alleen tonen als er nog geen laadschakelaar gekozen is
+                carSwitchLabel.text = "Laadschakelaar kiezen…"
+                carSwitchLabel.visibility = if (sw != null) View.GONE else View.VISIBLE
                 // Opgeslagen venster uit de automatisering halen
                 if (!carDirty) cfg?.optString("description")?.let { d ->
                     Regex("(\\d{2}):(\\d{2})-(\\d{2}):(\\d{2})").find(d)?.let { m ->
