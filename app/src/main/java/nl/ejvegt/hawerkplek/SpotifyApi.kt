@@ -331,6 +331,9 @@ class SpotifyApi(private val context: Context) {
         }
     }
 
+    /** Naar het volgende nummer (in de wachtrij). */
+    fun next() { call("POST", "/me/player/next") }
+
     /** Wachtrij van wat er nu speelt: (titel, artiest, hoes). */
     fun queue(): List<Triple<String, String, String?>> {
         val arr = JSONObject(call("GET", "/me/player/queue")).optJSONArray("queue") ?: JSONArray()

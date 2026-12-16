@@ -12622,7 +12622,31 @@ class MainActivity : Activity() {
                         setTypeface(typeface, Typeface.BOLD)
                         setPadding(dp(2), dp(4), 0, dp(6))
                     })
-                    items.forEach { (t, a, img) -> queueList.addView(queueRow(t, a, img, false)) }
+                    items.forEachIndexed { i, (t, a, img) ->
+                        val v = queueRow(t, a, img, false)
+                        v.isClickable = true
+                        v.setOnClickListener {
+                            // Direct naar dit nummer: net als in de Spotify-app vervallen de nummers ervoor
+                            Toast.makeText(this, "▶ $t", Toast.LENGTH_SHORT).show()
+                            thread {
+                                val ok = runCatching {
+                                    if (entity == SPOTIFY && spotify.isLoggedIn()) {
+                                        repeat(i + 1) { k -> spotify.next(); if (k < i) Thread.sleep(250) }
+                                    } else repeat(i + 1) { k ->
+                                        quietService("media_player/media_next_track", JSONObject().put("entity_id", entity))
+                                        if (k < i) Thread.sleep(400)
+                                    }
+                                }
+                                Thread.sleep(1_200)
+                                runOnUiThread {
+                                    lastFetch = 0
+                                    if (ok.isFailure) Toast.makeText(this, "Overslaan mislukt: ${ok.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                                    if (queueOpen) loadQueue()
+                                }
+                            }
+                        }
+                        queueList.addView(v)
+                    }
                 }
             }
         }
