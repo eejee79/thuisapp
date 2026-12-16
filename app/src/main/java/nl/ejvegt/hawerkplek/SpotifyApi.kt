@@ -336,8 +336,20 @@ class SpotifyApi(private val context: Context) {
 
     /** Wachtrij van wat er nu speelt: (titel, artiest, hoes). */
     fun queue(): List<Triple<String, String, String?>> {
-        val arr = JSONObject(call("GET", "/me/player/queue")).optJSONArray("queue") ?: JSONArray()
-        return (0 until minOf(arr.length(), 30)).map { arr.getJSONObject(it) }.map { t ->
+        val o = JSONObject(call("GET", "/me/player/queue"))
+        val arr = o.optJSONArray("queue") ?: JSONArray()
+        // Spotify vult de wachtrij aan tot ±20 nummers door het album/de playlist te herhalen, ook als
+        // herhalen uit staat. Daarom stoppen bij het eerste nummer dat al eerder voorkwam (of nu speelt).
+        val seen = HashSet<String>()
+        o.optJSONObject("currently_playing")?.optString("uri")?.takeIf { it.isNotEmpty() }?.let { seen.add(it) }
+        val list = ArrayList<JSONObject>()
+        for (i in 0 until minOf(arr.length(), 30)) {
+            val t = arr.getJSONObject(i)
+            val u = t.optString("uri")
+            if (u.isNotEmpty() && !seen.add(u)) break
+            list.add(t)
+        }
+        return list.map { t ->
             val artists = t.optJSONArray("artists")?.let { a -> (0 until a.length()).joinToString(", ") { a.getJSONObject(it).optString("name") } }
                 ?: t.optJSONObject("show")?.optString("name").orEmpty()
             Triple(t.optString("name"), artists, img(t.optJSONObject("album")))
