@@ -1799,9 +1799,14 @@ class MainActivity : Activity() {
     /** Geluid bij camerabeeld: standaard uit, één tik zet het aan (geldt zolang de app open is). */
     private var camSoundOn = false
     private fun soundButton(getPlayer: () -> androidx.media3.exoplayer.ExoPlayer?) = TextView(this).apply {
-        fun paint() { text = if (camSoundOn) "🔊" else "🔇" }
-        paint(); textSize = 24f; setPadding(dp(18), dp(12), dp(18), dp(12)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
-        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x66000000) }
+        val bg = GradientDrawable().apply { cornerRadius = dp(24).toFloat() }
+        fun paint() {
+            text = if (camSoundOn) "🔊  Geluid aan" else "🔇  Geluid uit"
+            bg.setColor(if (camSoundOn) 0xCC2E7D32.toInt() else 0xCC333333.toInt())
+        }
+        background = bg
+        paint(); textSize = 16f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+        setPadding(dp(18), dp(10), dp(20), dp(10))
         isClickable = true
         setOnClickListener {
             camSoundOn = !camSoundOn
