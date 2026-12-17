@@ -1861,7 +1861,124 @@ class MainActivity : Activity() {
     }
 
     @Volatile private var camEventBase = ""
+    private val frigate by lazy {
+        FrigateApi({ prefs().getString("frigate_url", "")!!.trim().ifEmpty { "https://192.168.50.208:8971" } },
+            { prefs().getString("frigate_user", "")!! }, { prefs().getString("frigate_pass", "")!! })
+    }
+    /** Selecteren om te verwijderen (lang drukken op een detectie). */
+    private val camSelected = LinkedHashSet<String>()
+    private var camSelecting = false
+    private var camShown: List<CamEvent> = emptyList()
+    private val camRows = HashMap<String, View>()
+    private var camSelBar: LinearLayout? = null
+
+    private fun paintCamRow(id: String) {
+        val v = camRows[id] ?: return
+        (v.background as GradientDrawable).setColor(if (id in camSelected) 0xFF3A1E1E.toInt() else 0xFF1E1E1E.toInt())
+        (v.background as GradientDrawable).setStroke(dp(2), if (id in camSelected) 0xFFEF5350.toInt() else Color.TRANSPARENT)
+    }
+
+    private fun toggleCamSel(id: String) {
+        if (id in camSelected) camSelected.remove(id) else camSelected.add(id)
+        paintCamRow(id)
+        if (camSelected.isEmpty()) stopCamSelecting() else updateCamSelBar()
+    }
+
+    private fun stopCamSelecting() {
+        camSelecting = false
+        val ids = camSelected.toList(); camSelected.clear()
+        ids.forEach { paintCamRow(it) }
+        camSelBar?.visibility = View.GONE
+    }
+
+    private fun updateCamSelBar() {
+        val bar = camSelBar ?: LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply { setColor(0xFF2A1A1A.toInt()); cornerRadius = dp(10).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            addView(TextView(this@MainActivity).apply { textSize = 15f; setTextColor(Color.WHITE); tag = "count"
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            fun btn(t: String, bg: Int, f: () -> Unit) = TextView(this@MainActivity).apply {
+                text = t; textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(16).toFloat() }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) }
+                isClickable = true; setOnClickListener { f() }
+            }
+            addView(btn("Alles", 0xFF333333.toInt()) {
+                camShown.mapNotNull { it.frigateEvent }.forEach { camSelected.add(it) }
+                camShown.mapNotNull { it.frigateEvent }.forEach { paintCamRow(it) }; updateCamSelBar()
+            })
+            addView(btn("Annuleren", 0xFF333333.toInt()) { stopCamSelecting() })
+            addView(btn("🗑 Verwijderen", 0xFFC62828.toInt()) { confirmCamDelete() })
+        }.also { b -> camSelBar = b; (camEvents.parent as ViewGroup).let { it.addView(b, it.indexOfChild(camEvents)) } }
+        bar.visibility = View.VISIBLE
+        bar.findViewWithTag<TextView>("count").text = "${camSelected.size} geselecteerd"
+    }
+
+    private fun confirmCamDelete() {
+        if (camSelected.isEmpty()) return
+        if (!frigate.configured()) { showFrigateLogin { confirmCamDelete() }; return }
+        val n = camSelected.size
+        SheetAlert(this).setTitle("$n ${if (n == 1) "opname" else "opnames"} verwijderen?")
+            .setMessage("De ${if (n == 1) "detectie wordt" else "detecties worden"} met clip en snapshot definitief uit Frigate verwijderd. Dit kan niet ongedaan worden gemaakt.")
+            .setPositiveButton("Verwijderen") { _, _ -> deleteCamSelected() }
+            .setNegativeButton("Annuleren", null)
+            .show()
+    }
+
+    private fun deleteCamSelected() {
+        val ids = camSelected.toList()
+        camSelBar?.findViewWithTag<TextView>("count")?.text = "Verwijderen…"
+        thread {
+            var ok = 0; var err: String? = null
+            for (id in ids) {
+                val r = runCatching { frigate.deleteEvent(id) }
+                if (r.isSuccess) ok++ else { err = r.exceptionOrNull()?.message; if (err?.contains("inlog") == true) break }
+            }
+            runOnUiThread {
+                stopCamSelecting()
+                Toast.makeText(this, if (err == null) "$ok verwijderd" else "$ok verwijderd · $err", Toast.LENGTH_LONG).show()
+                if (err?.contains("inlog") == true) showFrigateLogin(null)
+                camEventsAt = 0; refreshCams(true)
+            }
+        }
+    }
+
+    /** Frigate-inlog voor verwijderen (alleen in deze app op dit toestel bewaard). */
+    private fun showFrigateLogin(then: (() -> Unit)?) {
+        val p = prefs()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), dp(4)) }
+        fun field(hint: String, v: String, pw: Boolean = false) = EditText(this).apply {
+            this.hint = hint; setText(v); setTextColor(Color.WHITE); setHintTextColor(0xFF777777.toInt()); isSingleLine = true
+            inputType = if (pw) android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                else android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }.also { box.addView(it) }
+        val url = field("Adres, bijv. https://192.168.50.208:8971", p.getString("frigate_url", "")!!.ifEmpty { "https://192.168.50.208:8971" })
+        val user = field("Gebruikersnaam (Frigate)", p.getString("frigate_user", "")!!)
+        val pass = field("Wachtwoord (Frigate)", "", pw = true)
+        box.addView(TextView(this).apply {
+            text = "Home Assistant kan Frigate-opnames niet verwijderen; daarvoor praat Thuisbasis rechtstreeks met Frigate (alleen thuis of via VPN). " +
+                "Tip: maak in Frigate een aparte gebruiker voor Thuisbasis (rol admin)."
+            textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(10), 0, 0)
+        })
+        SheetAlert(this).setTitle("Frigate-inlog")
+            .setView(box)
+            .setPositiveButton("Opslaan") { _, _ ->
+                val e = p.edit().putString("frigate_url", url.text.toString().trim().trimEnd('/')).putString("frigate_user", user.text.toString().trim())
+                if (pass.text.isNotEmpty()) e.putString("frigate_pass", pass.text.toString())
+                e.apply()
+                then?.invoke()
+            }
+            .setNegativeButton("Annuleren", null)
+            .show()
+    }
+
     private fun showCamEvents(ev: List<CamEvent>) {
+        if (camSelecting) return   // niet verversen tijdens selecteren
+        camShown = ev
+        camRows.clear()
         camEvents.removeAllViews()
         if (ev.isEmpty()) {
             camEvents.addView(TextView(this).apply { text = "Geen detecties in de afgelopen 24 uur"; textSize = 14f; setTextColor(0xFF9A9A9A.toInt()) })
@@ -1892,7 +2009,19 @@ class MainActivity : Activity() {
                     textSize = 14f; setTextColor(0xFF9A9A9A.toInt())
                 })
                 isClickable = true
-                setOnClickListener { if (e.frigateEvent != null) openCamEvent(e) else openCamFull(e.cam.full, e.cam.name) }
+                setOnClickListener {
+                    val fid = e.frigateEvent
+                    if (camSelecting && fid != null) toggleCamSel(fid)
+                    else if (fid != null) openCamEvent(e) else openCamFull(e.cam.full, e.cam.name)
+                }
+                e.frigateEvent?.let { fid ->
+                    camRows[fid] = this
+                    setOnLongClickListener {
+                        camSelecting = true
+                        if (fid !in camSelected) toggleCamSel(fid)
+                        true
+                    }
+                }
             })
         }
     }
