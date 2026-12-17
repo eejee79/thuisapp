@@ -2244,8 +2244,22 @@ class MainActivity : Activity() {
                 .setForceUseRtpTcp(true)          // TCP: geen haperingen door verloren UDP-pakketjes op wifi
                 .setTimeoutMs(5_000)
                 .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$name"))
-            // Thuis: rechtstreeks uit Frigate (go2rtc), beeld en geluid ongewijzigd. Lukt dat niet (buitenshuis): via Home Assistant.
-            startPlayer("Frigate", rtsp(stream)) { e -> if (open && !live) viaHa(e) }
+            // Thuis (of via VPN): rechtstreeks uit Frigate (go2rtc), beeld en geluid ongewijzigd.
+            // Eerst snel kijken of Frigate bereikbaar is; zo niet (buitenshuis): meteen via Home Assistant.
+            label.text = "$name  ·  verbinden…"
+            thread {
+                val reachable = runCatching {
+                    java.net.Socket().use { it.connect(java.net.InetSocketAddress(frigateHost(), 8554), 1_200) }; true
+                }.getOrDefault(false)
+                runOnUiThread {
+                    if (!open) return@runOnUiThread
+                    if (!reachable) { viaHa(null); return@runOnUiThread }
+                    var switched = false
+                    startPlayer("Frigate", rtsp(stream)) { e -> if (open && !live && !switched) { switched = true; viaHa(e) } }
+                    // Vangnet: na 8 s nog geen beeld → alsnog via HA
+                    handler.postDelayed({ if (open && !live && !switched) { switched = true; viaHa("time-out") } }, 8_000)
+                }
+            }
         }
         d.setOnDismissListener { open = false; player?.release(); player = null }
         d.show()
