@@ -1796,6 +1796,20 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Geluid bij camerabeeld: standaard uit, één tik zet het aan (geldt zolang de app open is). */
+    private var camSoundOn = false
+    private fun soundButton(getPlayer: () -> androidx.media3.exoplayer.ExoPlayer?) = TextView(this).apply {
+        fun paint() { text = if (camSoundOn) "🔊" else "🔇" }
+        paint(); textSize = 24f; setPadding(dp(18), dp(12), dp(18), dp(12)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0x66000000) }
+        isClickable = true
+        setOnClickListener {
+            camSoundOn = !camSoundOn
+            getPlayer()?.volume = if (camSoundOn) 1f else 0f
+            paint()
+        }
+    }
+
     private class CamEvent(val time: Long, val cam: Cam, val sensor: CamSensor,
                            val frigateEvent: String? = null, val hasClip: Boolean = false, val thumb: android.graphics.Bitmap? = null,
                            val endTime: Long = 0L)
@@ -2058,6 +2072,8 @@ class MainActivity : Activity() {
         img.setOnClickListener { d.dismiss() }
         d.setContentView(root)
         var player: androidx.media3.exoplayer.ExoPlayer? = null
+        root.addView(soundButton { player }, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END).apply { setMargins(0, dp(4), dp(64), 0) })
         d.setOnDismissListener { player?.release(); player = null }
         // Snapshot als eerste beeld (en als er geen clip is)
         e.thumb?.let { img.setImageBitmap(it) }
@@ -2071,7 +2087,7 @@ class MainActivity : Activity() {
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
             player = p
             video.player = p
-            p.volume = 0f
+            p.volume = if (camSoundOn) 1f else 0f
             p.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
             p.addListener(object : androidx.media3.common.Player.Listener {
                 override fun onRenderedFirstFrame() { img.visibility = View.GONE }
@@ -2130,6 +2146,9 @@ class MainActivity : Activity() {
         val tapper = View(this).apply { isClickable = true }
         root.addView(tapper, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         tapper.setOnClickListener { camFullOpen = null; d.dismiss() }
+        var livePlayer: () -> androidx.media3.exoplayer.ExoPlayer? = { null }
+        root.addView(soundButton { livePlayer() }, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(40)) })
         d.setOnCancelListener { camFullOpen = null }
         d.setContentView(root)
         camFullOpen = entity to name
@@ -2137,6 +2156,7 @@ class MainActivity : Activity() {
         var live = false
         var busy = false
         var player: androidx.media3.exoplayer.ExoPlayer? = null
+        livePlayer = { player }
         val fmt = java.text.SimpleDateFormat("HH:mm:ss", NL)
         val w = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
         // Foto's zolang de video nog niet loopt
@@ -2166,7 +2186,7 @@ class MainActivity : Activity() {
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).setLoadControl(lc).build()
             player = p
             video.player = p
-            p.volume = 0f
+            p.volume = if (camSoundOn) 1f else 0f
             p.addListener(object : androidx.media3.common.Player.Listener {
                 override fun onRenderedFirstFrame() {
                     live = true
