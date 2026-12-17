@@ -94,10 +94,6 @@ class MainActivity : Activity() {
                 "light.werkplek2_light_2",
                 "light.werkplek3_light_3",
             ),
-            "Slaapkamer" to listOf(
-                "light.slaapkamer1_light",
-                "light.slaapkamer2_light_2",
-            ),
             "Woonkamer" to listOf(
                 "light.dressoir_light",
                 "light.hanglamp1_light_2",
@@ -108,7 +104,6 @@ class MainActivity : Activity() {
             ),
             // "~woord": alle lampen in HA met dat woord in de naam of het id (nog niet in een andere groep)
             "Overloop" to listOf("~overloop"),
-            "Keuken" to listOf("~keuken"),
             // Slimme stekker (switch); lege titel = de naam uit Home Assistant
             "" to listOf("switch.tz3000_gvn91tmx_ts011f"),
         )
