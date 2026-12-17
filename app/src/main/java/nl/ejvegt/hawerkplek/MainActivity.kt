@@ -897,6 +897,7 @@ class MainActivity : Activity() {
         // Meldingen voor nieuwe versies (achtergrond) + toestemming voor meldingen (Android 13+)
         UpdateCheckJob.ensureChannel(this)
         UpdateCheckJob.schedule(this)
+        CameraAlertService.start(this)   // camerameldingen (als aangezet)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
@@ -2083,66 +2084,60 @@ class MainActivity : Activity() {
         handler.post(tick)
     }
 
-    /** Thuisbasis geopend via een melding: thuisbasis://camera/<camera-entiteit> */
+    /** Thuisbasis geopend via een melding: thuisbasis://camera/<entiteit> of thuisbasis://event/<instantie>/<camera>/<id>?label=… */
     private fun handleCamLink(intent: Intent?) {
         val u = intent?.data ?: return
-        if (u.scheme != "thuisbasis" || u.host != "camera") return
+        if (u.scheme != "thuisbasis" || (u.host != "camera" && u.host != "event")) return
         intent.data = null
         selectTab(TAB_CAM)
+        if (u.host == "event") {
+            val seg = u.pathSegments
+            if (seg.size < 3) return
+            val (cid, camName, id) = Triple(seg[0], seg[1], seg[2])
+            val label = u.getQueryParameter("label") ?: "person"
+            thread {
+                if (cams.isEmpty()) runCatching { cams = loadCams() }
+                val cam = cams.firstOrNull { it.frigateCam == camName }
+                    ?: Cam(camName, camName.replace('_', ' ').replaceFirstChar { it.uppercase() }, "camera.$camName", "camera.$camName", emptyList(), cid, camName)
+                val t = (id.substringBefore('-').toDoubleOrNull()?.times(1000))?.toLong() ?: System.currentTimeMillis()
+                val ev = CamEvent(t, cam, CamSensor("frigate:$id", label, camKind(label) ?: label, false), id, hasClip = true)
+                runOnUiThread { if (!isFinishing) openCamEvent(ev) }
+            }
+            return
+        }
         val ent = u.lastPathSegment ?: return
         val cam = cams.firstOrNull { it.thumb == ent || it.full == ent }
         openCamFull(cam?.full ?: ent, cam?.name ?: "Camera")
     }
 
-    // ---------- Meldingen bij detectie (HA-automatisering → HA-app op de telefoon) ----------
-    private val CAM_AUTOMATION_ID = "thuisbasis_camera_meldingen"
-    private val CAM_AUTOMATION_ENTITY = "automation.thuisbasis_camera_meldingen"
+    // ---------- Meldingen bij detectie: rechtstreeks in Thuisbasis (CameraAlertService) ----------
+    private val FRIGATE_LABELS = listOf("person" to "👤  Persoon", "car" to "🚗  Auto", "bicycle" to "🚲  Fiets", "motorcycle" to "🏍  Motor",
+        "dog" to "🐕  Hond", "cat" to "🐈  Kat", "bird" to "🐦  Vogel", "package" to "📦  Pakket")
 
     private fun showCamNotifySettings() {
-        camNotifyBtn.text = "🔔 …"
-        thread {
-            val r = runCatching {
-                val svc = JSONArray(haRequest("GET", "/api/services", null))
-                val phones = (0 until svc.length()).map { svc.getJSONObject(it) }.firstOrNull { it.optString("domain") == "notify" }
-                    ?.optJSONObject("services")?.keys()?.asSequence()?.filter { it.startsWith("mobile_app_") }?.toList().orEmpty()
-                val cfg = runCatching { JSONObject(haRequest("GET", "/api/config/automation/config/$CAM_AUTOMATION_ID", null)) }.getOrNull()
-                val on = stateOf(CAM_AUTOMATION_ENTITY)?.optString("state") == "on"
-                Triple(phones, cfg, on)
-            }
-            runOnUiThread {
-                camNotifyBtn.text = "🔔 Meldingen"
-                r.onFailure { Toast.makeText(this, "Mislukt: ${it.message}", Toast.LENGTH_LONG).show() }
-                r.onSuccess { (phones, cfg, on) -> camNotifyDialog(phones, cfg, on) }
-            }
-        }
-    }
-
-    private fun camNotifyDialog(phones: List<String>, cfg: JSONObject?, on: Boolean) {
-        if (phones.isEmpty()) {
+        val p = prefs()
+        val fc = cams.filter { it.frigateCam.isNotEmpty() }
+        if (fc.isEmpty()) {
             SheetAlert(this).setTitle("Meldingen bij detectie")
-                .setMessage("Er is geen telefoon met de Home Assistant-app gevonden. Installeer de HA-app op je telefoon en log in; daarna kun je hier meldingen aanzetten.")
-                .setPositiveButton("OK", null).show()
+                .setMessage("Er zijn nog geen Frigate-camera's gevonden in Home Assistant.").setPositiveButton("OK", null).show()
             return
         }
-        val desc = cfg?.optString("description").orEmpty()
-        val curPhones = Regex("phones=([a-z0-9_,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet() ?: setOf(phones.first())
-        val curKinds = Regex("kinds=([a-z,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet() ?: setOf("persoon", "voertuig")
-        val curCams = Regex("cams=([a-z0-9_.,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet()
+        val on0 = p.getBoolean(CameraAlertService.KEY_ON, false)
+        val labels0 = p.getString(CameraAlertService.KEY_LABELS, "person")!!.split(',').toSet()
+        val cams0 = p.getString(CameraAlertService.KEY_CAMS, "")!!.split(',').filter { it.isNotEmpty() }.toSet()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), dp(4)) }
         fun label(t: String) = TextView(this).apply { text = t; textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(12), 0, dp(4)) }
         fun check(t: String, c: Boolean) = android.widget.CheckBox(this).apply { text = t; isChecked = c; setTextColor(Color.WHITE) }
-        val enable = android.widget.Switch(this).apply { text = "Meldingen aan"; isChecked = on && cfg != null; setTextColor(Color.WHITE); textSize = 16f }
+        val enable = android.widget.Switch(this).apply { text = "Meldingen op deze telefoon"; isChecked = on0; setTextColor(Color.WHITE); textSize = 16f }
         box.addView(enable)
         box.addView(label("Bij"))
-        val kinds = listOf("persoon", "voertuig", "dier", "pakket", "beweging").filter { k -> cams.any { c -> c.sensors.any { it.kind == k } } }
-        val kindBoxes = kinds.map { k -> k to check("${camIcon(k)}  ${k.replaceFirstChar { it.uppercase() }}", k in curKinds).also { box.addView(it) } }
+        val labelBoxes = FRIGATE_LABELS.map { (k, t) -> k to check(t, k in labels0).also { box.addView(it) } }
         box.addView(label("Camera's"))
-        val camBoxes = cams.map { c -> c to check(c.name, curCams?.contains(c.thumb) ?: true).also { box.addView(it) } }
-        box.addView(label("Naar telefoon"))
-        val phoneBoxes = phones.map { p -> p to check(p.removePrefix("mobile_app_").replace('_', ' '), p in curPhones).also { box.addView(it) } }
+        val camBoxes = fc.map { c -> c to check(c.name, cams0.isEmpty() || c.frigateCam in cams0).also { box.addView(it) } }
         box.addView(TextView(this).apply {
-            text = "Home Assistant stuurt de melding met een foto via de HA-app, ook als je niet thuis bent. " +
-                "Een tik op de melding opent de camera in Thuisbasis. Hooguit één melding per minuut."
+            text = "Thuisbasis houdt een zuinige verbinding met Home Assistant open en meldt direct wat Frigate ziet, met foto. " +
+                "Een tik op de melding opent de opname. Hooguit één melding per minuut per camera. " +
+                "Frigate herkent alleen wat in zijn configuratie onder 'objects' staat (nu: personen)."
             textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(12), 0, 0)
         })
         val dlg = SheetAlert(this).setTitle("Meldingen bij detectie")
@@ -2152,60 +2147,44 @@ class MainActivity : Activity() {
             .create()
         dlg.setOnShowListener {
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val selKinds = kindBoxes.filter { it.second.isChecked }.map { it.first }
-                val selCams = camBoxes.filter { it.second.isChecked }.map { it.first }
-                val selPhones = phoneBoxes.filter { it.second.isChecked }.map { it.first }
-                if (enable.isChecked && (selKinds.isEmpty() || selCams.isEmpty() || selPhones.isEmpty())) {
-                    Toast.makeText(this, "Kies minstens één soort, camera en telefoon", Toast.LENGTH_SHORT).show(); return@setOnClickListener
+                val labels = labelBoxes.filter { it.second.isChecked }.map { it.first }
+                val sel = camBoxes.filter { it.second.isChecked }.map { it.first }
+                if (enable.isChecked && (labels.isEmpty() || sel.isEmpty())) {
+                    Toast.makeText(this, "Kies minstens één soort en één camera", Toast.LENGTH_SHORT).show(); return@setOnClickListener
                 }
                 dlg.dismiss()
-                saveCamNotify(enable.isChecked, selKinds, selCams, selPhones)
+                p.edit()
+                    .putBoolean(CameraAlertService.KEY_ON, enable.isChecked)
+                    .putString(CameraAlertService.KEY_LABELS, labels.joinToString(","))
+                    .putString(CameraAlertService.KEY_CAMS, if (sel.size == fc.size) "" else sel.joinToString(",") { it.frigateCam })
+                    .putString(CameraAlertService.KEY_CID, fc.first().frigateId)
+                    .apply()
+                if (enable.isChecked) {
+                    CameraAlertService.start(this)
+                    askBatteryExemption()
+                    Toast.makeText(this, "Meldingen aan", Toast.LENGTH_SHORT).show()
+                } else {
+                    CameraAlertService.stop(this)
+                    Toast.makeText(this, "Meldingen uit", Toast.LENGTH_SHORT).show()
+                }
             }
         }
         dlg.show()
     }
 
-    private fun saveCamNotify(enabled: Boolean, kinds: List<String>, sel: List<Cam>, phones: List<String>) {
-        thread {
-            val r = runCatching {
-                if (!enabled) {
-                    quietService("automation/turn_off", JSONObject().put("entity_id", CAM_AUTOMATION_ENTITY))
-                    return@runCatching "Meldingen uit"
+    /** Zonder uitzondering op accubesparing kan Android de verbinding 's nachts verbreken. */
+    private fun askBatteryExemption() {
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        SheetAlert(this).setTitle("Accubesparing")
+            .setMessage("Zodat meldingen ook binnenkomen als de telefoon een tijd stil ligt, kan Thuisbasis worden uitgezonderd van accubesparing. Dat kost weinig accu.")
+            .setPositiveButton("Uitzonderen") { _, _ ->
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
                 }
-                // Sensor → camera (voor de foto in de melding) en → naam (voor de titel)
-                val map = JSONObject(); val names = JSONObject(); val kindOf = JSONObject()
-                val sensors = sel.flatMap { c -> c.sensors.filter { it.kind in kinds }.map { c to it } }
-                if (sensors.isEmpty()) throw Exception("Geen passende sensoren bij deze camera's")
-                sensors.forEach { (c, s) -> map.put(s.id, c.thumb); names.put(s.id, c.name); kindOf.put(s.id, s.kind) }
-                val notifyData = JSONObject()
-                    .put("title", "{{ names[trigger.entity_id] }}")
-                    .put("message", "{{ kinds[trigger.entity_id] | capitalize }} gedetecteerd om {{ now().strftime('%H:%M') }}")
-                    .put("data", JSONObject()
-                        .put("image", "/api/camera_proxy/{{ cams[trigger.entity_id] }}")
-                        .put("clickAction", "thuisbasis://camera/{{ cams[trigger.entity_id] }}")
-                        .put("tag", "camera-{{ cams[trigger.entity_id] }}")
-                        .put("channel", "Camera")
-                        .put("importance", "high"))
-                val actions = JSONArray()
-                phones.forEach { p -> actions.put(JSONObject().put("action", "notify.$p").put("data", notifyData)) }
-                actions.put(JSONObject().put("delay", JSONObject().put("seconds", 60)))   // hooguit één per minuut
-                val cfg = JSONObject()
-                    .put("id", CAM_AUTOMATION_ID)
-                    .put("alias", "Thuisbasis camerameldingen")
-                    .put("description", "Ingesteld in de Thuisbasis-app. kinds=${kinds.joinToString(",")} cams=${sel.joinToString(",") { it.thumb }} phones=${phones.joinToString(",")}")
-                    .put("mode", "single")
-                    .put("max_exceeded", "silent")
-                    .put("triggers", JSONArray().put(JSONObject().put("trigger", "state")
-                        .put("entity_id", JSONArray(sensors.map { it.second.id })).put("from", "off").put("to", "on")))
-                    .put("variables", JSONObject().put("cams", map).put("names", names).put("kinds", kindOf))
-                    .put("actions", actions)
-                haRequest("POST", "/api/config/automation/config/$CAM_AUTOMATION_ID", cfg.toString())
-                Thread.sleep(1_200)
-                haRequest("POST", "/api/services/automation/turn_on", JSONObject().put("entity_id", CAM_AUTOMATION_ENTITY).toString())
-                "Meldingen aan"
             }
-            runOnUiThread { Toast.makeText(this, r.getOrElse { "Opslaan mislukt: ${it.message}" }, Toast.LENGTH_LONG).show() }
-        }
+            .setNegativeButton("Niet nu", null)
+            .show()
     }
 
     // ---- Gezien-status rechtstreeks uit de gedeelde Kodi-database op de NAS (kleine dienst op de Mint-pc) ----
