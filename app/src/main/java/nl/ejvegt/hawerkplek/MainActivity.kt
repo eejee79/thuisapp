@@ -1748,7 +1748,7 @@ class MainActivity : Activity() {
                 val sub = TextView(this).apply { textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(dp(4), dp(2), dp(4), 0) }
                 if (!land) { card.addView(nameView); card.addView(sub) }
                 card.setOnClickListener { openCamFull(c.full, c.name) }
-                card.setOnLongClickListener { askHideCam(c); true }
+                card.setOnLongClickListener { camMenu(c); true }
                 camList.addView(card)
                 camCards[c.dev] = CamCard(img, sub)
             }
@@ -1838,6 +1838,62 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun camMenu(c: Cam) {
+        val direct = camDirect(c.thumb) != null
+        SheetAlert(this).setTitle(c.name)
+            .setItems(arrayOf(if (direct) "Rechtstreeks verbinden (aan) – wijzigen" else "Rechtstreeks verbinden (vloeiend beeld)", "Verbergen")) { _, i ->
+                if (i == 0) showCamDirectSettings(c) else askHideCam(c)
+            }.show()
+    }
+
+    /** Rechtstreekse verbinding met de camera (RTSP, alleen thuis): host, gebruiker, wachtwoord, stream. */
+    private class CamDirect(val host: String, val user: String, val pass: String, val main: Boolean)
+    private fun camDirect(entity: String): CamDirect? {
+        val host = prefs().getString("cam_host_$entity", "")!!.trim()
+        if (host.isEmpty()) return null
+        return CamDirect(host, prefs().getString("cam_user_$entity", "admin")!!, prefs().getString("cam_pass_$entity", "")!!,
+            prefs().getBoolean("cam_main_$entity", true))
+    }
+
+    private fun showCamDirectSettings(c: Cam) {
+        val cur = camDirect(c.thumb)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), dp(4)) }
+        fun field(hint: String, v: String, pw: Boolean = false) = EditText(this).apply {
+            this.hint = hint; setText(v); setTextColor(Color.WHITE); setHintTextColor(0xFF777777.toInt()); isSingleLine = true
+            inputType = if (pw) android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                else android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }.also { box.addView(it) }
+        val host = field("IP-adres camera, bijv. 192.168.50.30", cur?.host ?: "")
+        val user = field("Gebruikersnaam", cur?.user ?: "admin")
+        val pass = field("Wachtwoord van de camera", cur?.pass ?: "", pw = true)
+        val main = android.widget.CheckBox(this).apply {
+            text = "Scherp beeld (hoofdstream, 4K)"; isChecked = cur?.main ?: true; setTextColor(Color.WHITE)
+        }
+        box.addView(main)
+        box.addView(TextView(this).apply {
+            text = "Thuis haalt Thuisbasis het beeld dan rechtstreeks bij de camera (RTSP), net als de camera-app zelf: vloeiend en " +
+                "bijna zonder vertraging. Buitenshuis gaat het via Home Assistant. Zet in de Reolink-instellingen RTSP aan " +
+                "(Netwerk → Geavanceerd → Poortinstellingen). Haperend? Zet 'Scherp beeld' uit voor de lichte stream."
+            textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(10), 0, 0)
+        })
+        SheetAlert(this).setTitle("${c.name}: rechtstreeks")
+            .setView(box)
+            .setPositiveButton("Opslaan") { _, _ ->
+                prefs().edit()
+                    .putString("cam_host_${c.thumb}", host.text.toString().trim().removePrefix("http://").removePrefix("https://").trimEnd('/'))
+                    .putString("cam_user_${c.thumb}", user.text.toString().trim())
+                    .putString("cam_pass_${c.thumb}", pass.text.toString())
+                    .putBoolean("cam_main_${c.thumb}", main.isChecked)
+                    .apply()
+                Toast.makeText(this, "Opgeslagen. Tik op de camera voor live beeld.", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Uitzetten") { _, _ ->
+                prefs().edit().remove("cam_host_${c.thumb}").remove("cam_pass_${c.thumb}").apply()
+            }
+            .setNegativeButton("Annuleren", null)
+            .show()
+    }
+
     private fun askHideCam(c: Cam) {
         val hidden = prefs().getString("cam_hidden", "")!!.split(',').filter { it.isNotEmpty() }
         val allHidden = hidden.isNotEmpty()
@@ -1902,40 +1958,62 @@ class MainActivity : Activity() {
                 handler.postDelayed(this, 1_000)
             }
         }
-        // Live video starten
-        thread {
-            val base = haBase()
-            val r = runCatching { HaStats(base, haToken()).cameraStream(entity) }
-            runOnUiThread {
-                if (!open) return@runOnUiThread
-                r.onFailure { label.text = "$name  ·  geen live video (${it.message}), foto elke seconde" }
-                r.onSuccess { path ->
-                    val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
-                    player = p
-                    video.player = p
-                    p.volume = 0f
-                    p.addListener(object : androidx.media3.common.Player.Listener {
-                        override fun onRenderedFirstFrame() {
-                            live = true
-                            img.visibility = View.GONE
-                            label.text = "$name  ·  live"
+        // Live video: thuis rechtstreeks bij de camera (RTSP, vloeiend), anders de HLS-stream via Home Assistant
+        val cam = cams.firstOrNull { it.full == entity || it.thumb == entity }
+        val direct = camDirect(cam?.thumb ?: entity) ?: camDirect(entity)
+        fun startPlayer(how: String, src: androidx.media3.exoplayer.source.MediaSource, onFail: (String) -> Unit) {
+            player?.release()
+            // Kleine buffer: zo dicht mogelijk op live
+            val lc = androidx.media3.exoplayer.DefaultLoadControl.Builder().setBufferDurationsMs(500, 4_000, 250, 500).build()
+            val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).setLoadControl(lc).build()
+            player = p
+            video.player = p
+            p.volume = 0f
+            p.addListener(object : androidx.media3.common.Player.Listener {
+                override fun onRenderedFirstFrame() {
+                    live = true
+                    img.visibility = View.GONE
+                    label.text = "$name  ·  live ($how)"
+                }
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    if (live) { p.prepare(); return }   // even weggevallen: opnieuw
+                    onFail(error.errorCodeName)
+                }
+            })
+            p.setMediaSource(src)
+            p.playWhenReady = true
+            p.prepare()
+            label.text = "$name  ·  video starten ($how)…"
+        }
+        fun viaHa(reason: String?) {
+            thread {
+                val base = haBase()
+                val r = runCatching { HaStats(base, haToken()).cameraStream(entity) }
+                runOnUiThread {
+                    if (!open) return@runOnUiThread
+                    r.onFailure { label.text = "$name  ·  geen live video (${it.message}), foto elke seconde" }
+                    r.onSuccess { path ->
+                        val item = androidx.media3.common.MediaItem.Builder().setUri(base + path)
+                            .setLiveConfiguration(androidx.media3.common.MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(2_000).build()).build()
+                        val src = androidx.media3.exoplayer.hls.HlsMediaSource.Factory(androidx.media3.datasource.DefaultHttpDataSource.Factory()).createMediaSource(item)
+                        startPlayer(if (reason != null) "via HA, rechtstreeks: $reason" else "via HA", src) { e ->
+                            label.text = "$name  ·  live video lukt niet ($e), foto elke seconde"
                         }
-                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                            if (live) { p.prepare(); return }   // even weggevallen: opnieuw
-                            label.text = "$name  ·  live video lukt niet (${error.errorCodeName}), foto elke seconde"
-                        }
-                    })
-                    val item = androidx.media3.common.MediaItem.Builder()
-                        .setUri(base + path)
-                        .setLiveConfiguration(androidx.media3.common.MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(2_000).build())
-                        .build()
-                    p.setMediaItem(item)
-                    p.playWhenReady = true
-                    p.prepare()
-                    label.text = "$name  ·  video starten…"
+                    }
                 }
             }
         }
+        if (direct != null) {
+            fun enc(x: String) = java.net.URLEncoder.encode(x, "UTF-8").replace("+", "%20")
+            val path = if (direct.main) "Preview_01_main" else "Preview_01_sub"
+            val auth = if (direct.user.isNotEmpty()) "${enc(direct.user)}:${enc(direct.pass)}@" else ""
+            val hostPort = if (':' in direct.host) direct.host else "${direct.host}:554"
+            val src = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
+                .setForceUseRtpTcp(true)          // TCP: geen haperingen door verloren UDP-pakketjes op wifi
+                .setTimeoutMs(6_000)
+                .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://$auth$hostPort/$path"))
+            startPlayer("rechtstreeks", src) { e -> if (open && !live) viaHa(e) }
+        } else viaHa(null)
         d.setOnDismissListener { open = false; player?.release(); player = null }
         d.show()
         handler.post(tick)

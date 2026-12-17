@@ -20,8 +20,8 @@ android {
         applicationId = "nl.ejvegt.hawerkplek"
         minSdk = 26
         targetSdk = 35
-        versionCode = 284
-        versionName = "3.84"
+        versionCode = 285
+        versionName = "3.85"
 
         buildConfigField("String", "HA_URL", "\"${localProp("HA_URL")}\"")
         buildConfigField("String", "HA_URL_LOCAL", "\"${localProp("HA_URL_LOCAL")}\"")
@@ -90,6 +90,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")   // websocket naar HA (statistieken)
     implementation("androidx.media3:media3-exoplayer:1.5.1")       // live camerabeeld (HLS-stream van HA)
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.5.1")   // camera rechtstreeks (thuis): vloeiend
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("com.google.zxing:core:3.5.3")                                // QR-code maken (instellingen overzetten)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")   // QR-code scannen via Google Play (geen cameratoestemming nodig)
