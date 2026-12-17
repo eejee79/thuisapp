@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Meldingsicoon camera-detectie: beveiligingscamera (wit silhouet, Android kleurt het zelf) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.15,8.42L16.08,9.62l0.5,0.87 -1.73,1 -0.5,-0.87 -8.66,-5L5.19,4.75c-0.48,-0.28 -1.09,-0.11 -1.37,0.37L2.07,8.15c-0.28,0.48 -0.11,1.09 0.37,1.37l5.2,3 -0.7,1.21H3V12H1v6h2v-2.27h4.56c0.36,0 0.69,-0.19 0.87,-0.5l1.3,-2.25 3.49,2.02c0.48,0.28 1.09,0.11 1.37,-0.37l0.5,-0.87 1.73,-1 0.5,0.87 2.07,-1.2c0.48,-0.28 0.64,-0.89 0.37,-1.37l-2,-3.46C19.24,8.31 18.63,8.15 18.15,8.42z" />
+</vector>
