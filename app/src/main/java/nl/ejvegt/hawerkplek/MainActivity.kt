@@ -109,6 +109,8 @@ class MainActivity : Activity() {
             // "~woord": alle lampen in HA met dat woord in de naam of het id (nog niet in een andere groep)
             "Overloop" to listOf("~overloop"),
             "Keuken" to listOf("~keuken"),
+            // Slimme stekker (switch); lege titel = de naam uit Home Assistant
+            "" to listOf("switch.tz3000_gvn91tmx_ts011f"),
         )
 
         /** Dashboard: entiteiten in Home Assistant. */
@@ -2614,7 +2616,7 @@ class MainActivity : Activity() {
     // Elke schakelaar bedient een vaste lijst lampen (LIGHT_GROUPS bovenaan).
 
     private class HaLight(val id: String, val name: String, val state: String, val brightness: Int? = null, val dimmable: Boolean = false)
-    private class GroupCard(val root: LinearLayout, val sub: TextView, val sw: Switch, val seek: SeekBar) { var dragging = false }
+    private class GroupCard(val root: LinearLayout, val name: TextView, val sub: TextView, val sw: Switch, val seek: SeekBar) { var dragging = false }
 
     private val groupCards = mutableListOf<GroupCard>()
     private val groupMembers = MutableList(LIGHT_GROUPS.size) { emptyList<HaLight>() }
@@ -2640,7 +2642,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val name = TextView(this).apply {
-                text = title
+                text = title.ifEmpty { "Stekker" }
                 textSize = 21f
                 setTextColor(Color.WHITE)
                 setTypeface(typeface, Typeface.BOLD)
@@ -2672,7 +2674,7 @@ class MainActivity : Activity() {
             sw.setOnCheckedChangeListener { _, checked -> if (!updatingGroupSwitches) setGroup(index, checked) }
             root.setOnClickListener { if (sw.isEnabled) sw.toggle() }
             groupList.addView(root)
-            val gc = GroupCard(root, sub, sw, seek)
+            val gc = GroupCard(root, name, sub, sw, seek)
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     if (fromUser) sub.text = "Helderheid ${p.coerceAtLeast(1)}%"
@@ -2709,7 +2711,8 @@ class MainActivity : Activity() {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val id = o.optString("entity_id")
-                    if (!id.startsWith("light.")) continue
+                    // Lampen, plus schakelaars (stekkers) die met naam in een groep staan
+                    if (!id.startsWith("light.") && !(id.startsWith("switch.") && LIGHT_GROUPS.any { g -> id in g.second })) continue
                     val name = o.optJSONObject("attributes")?.optString("friendly_name")
                         ?.takeIf { it.isNotBlank() } ?: id.removePrefix("light.")
                     val at = o.optJSONObject("attributes")
@@ -2725,9 +2728,9 @@ class MainActivity : Activity() {
                     ids.flatMap { id ->
                         if (id.startsWith("~")) {
                             val w = id.drop(1)
-                            byId.values.filter { l -> l.id !in fixed &&
+                            byId.values.filter { l -> l.id.startsWith("light.") && l.id !in fixed &&
                                 (w in l.id.lowercase(NL) || w in l.name.lowercase(NL)) }.sortedBy { it.name }
-                        } else listOf(byId[id] ?: HaLight(id, id.removePrefix("light."), "not_found"))
+                        } else listOf(byId[id] ?: HaLight(id, id.substringAfter('.'), "not_found"))
                     }
                 }
                 runOnUiThread { showGroups(members) }
@@ -2751,6 +2754,7 @@ class MainActivity : Activity() {
             val usable = list.filter { it.state == "on" || it.state == "off" }
             val onCount = usable.count { it.state == "on" }
             card.sw.isEnabled = usable.isNotEmpty()
+            if (LIGHT_GROUPS[i].first.isEmpty()) list.firstOrNull { it.state != "not_found" }?.let { card.name.text = it.name }
             card.sw.isChecked = onCount > 0
             // Helderheid: gemiddelde van de dimbare lampen die aan staan
             val dims = usable.filter { it.dimmable }
@@ -2761,6 +2765,7 @@ class MainActivity : Activity() {
             if (!card.dragging) card.sub.text = when {
                 list.isEmpty() -> "Geen lampen gevonden"
                 usable.isEmpty() -> "Niet bereikbaar"
+                usable.size == 1 -> if (onCount > 0) "Aan" else "Uit"
                 onCount == 0 -> "Uit  ·  ${usable.size} lampen"
                 onCount == usable.size -> "Aan  ·  ${usable.size} lampen"
                 else -> "$onCount van ${usable.size} aan"
@@ -2797,10 +2802,13 @@ class MainActivity : Activity() {
         haBusy = true
         thread {
             try {
-                haRequest(
-                    "POST", "/api/services/light/${if (on) "turn_on" else "turn_off"}",
-                    JSONObject().put("entity_id", JSONArray(ids)).toString()
-                )
+                // Per soort: lampen via light.*, stekkers via switch.*
+                ids.groupBy { it.substringBefore('.') }.forEach { (domain, list) ->
+                    haRequest(
+                        "POST", "/api/services/$domain/${if (on) "turn_on" else "turn_off"}",
+                        JSONObject().put("entity_id", JSONArray(list)).toString()
+                    )
+                }
             } catch (e: Exception) {
                 runOnUiThread { statusText.text = "Schakelen mislukt:\n${e.message}" }
             } finally {
@@ -11454,12 +11462,14 @@ class MainActivity : Activity() {
         }
         status.text = "Alles uitzetten…"
         thread {
-            val lights = JSONArray().apply {
-                (LIGHT_GROUPS.flatMap { it.second }.filter { !it.startsWith("~") } +
-                    groupMembers.flatten().filter { it.state != "not_found" }.map { it.id }).distinct().forEach { put(it) }
-            }
-            val calls = listOf(
+            val allIds = (LIGHT_GROUPS.flatMap { it.second }.filter { !it.startsWith("~") } +
+                groupMembers.flatten().filter { it.state != "not_found" }.map { it.id }).distinct()
+            val lights = JSONArray().apply { allIds.filter { it.startsWith("light.") }.forEach { put(it) } }
+            // Stekkers op het Lampen-tabblad gaan ook uit
+            val plugs = JSONArray().apply { allIds.filter { it.startsWith("switch.") }.forEach { put(it) } }
+            val calls = listOfNotNull(
                 "light/turn_off" to JSONObject().put("entity_id", lights),
+                if (plugs.length() > 0) "switch/turn_off" to JSONObject().put("entity_id", plugs) else null,
                 "media_player/turn_off" to JSONObject().put("entity_id", MEDIA_TV),
                 "media_player/turn_off" to JSONObject().put("entity_id", DASH_RECEIVER),
                 // GoogleTV-box en TV+ blijven aan (uit = standby, en dan reageren ze traag/niet)
