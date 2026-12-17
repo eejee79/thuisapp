@@ -2192,11 +2192,24 @@ class MainActivity : Activity() {
             player = p
             video.player = p
             p.volume = if (camSoundOn) 1f else 0f
+            p.setAudioAttributes(androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), false)
+            var audioInfo = ""
             p.addListener(object : androidx.media3.common.Player.Listener {
                 override fun onRenderedFirstFrame() {
                     live = true
                     img.visibility = View.GONE
-                    label.text = "$name  ·  live ($how)"
+                    label.text = "$name  ·  live ($how)$audioInfo"
+                }
+                override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                    // Tijdelijk: laten zien of er geluid in de stream zit en of de telefoon het kan afspelen
+                    val audio = tracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_AUDIO }
+                    audioInfo = if (audio.isEmpty()) "\ngeen geluid in de stream" else "\ngeluid: " + audio.joinToString(", ") { g ->
+                        val f = g.getTrackFormat(0)
+                        "${(f.sampleMimeType ?: f.codecs ?: "?").substringAfter('/')} ${f.sampleRate}Hz" +
+                            (if (!g.isSupported) " (niet ondersteund)" else if (g.isSelected) " ✓" else "")
+                    }
+                    if (live) label.text = "$name  ·  live ($how)$audioInfo"
                 }
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                     if (live) { p.prepare(); return }   // even weggevallen: opnieuw
@@ -2230,7 +2243,7 @@ class MainActivity : Activity() {
             val src = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
                 .setForceUseRtpTcp(true)          // TCP: geen haperingen door verloren UDP-pakketjes op wifi
                 .setTimeoutMs(5_000)
-                .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$stream"))
+                .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$stream?video&audio=aac"))
             // Thuis: rechtstreeks uit Frigate (go2rtc). Lukt dat niet (buitenshuis): via Home Assistant.
             startPlayer("Frigate", src) { e -> if (open && !live) viaHa(e) }
         }
