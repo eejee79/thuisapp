@@ -1666,6 +1666,7 @@ class MainActivity : Activity() {
                 }
                 if (reloadEvents) {
                     val ev = loadCamEvents(); camEventsAt = System.currentTimeMillis()
+                    camEventBase = haBase()
                     runOnUiThread { showCamEvents(ev); updateCamSubs() }
                 }
                 // Beelden verversen (klein, lichte stream)
@@ -1857,6 +1858,7 @@ class MainActivity : Activity() {
         return out.sortedByDescending { it.time }.take(40)
     }
 
+    @Volatile private var camEventBase = ""
     private fun showCamEvents(ev: List<CamEvent>) {
         camEvents.removeAllViews()
         if (ev.isEmpty()) {
@@ -1871,8 +1873,10 @@ class MainActivity : Activity() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(10).toFloat() }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                if (e.thumb != null) addView(ImageView(this@MainActivity).apply {
-                    setImageBitmap(e.thumb); scaleType = ImageView.ScaleType.CENTER_CROP
+                if (e.frigateEvent != null) addView(ImageView(this@MainActivity).apply {
+                    // Miniatuur via de Frigate-integratie in HA (dit adres werkt zonder inlog, zoals in meldingen)
+                    loadImage(this, "${camEventBase}/api/frigate/${e.cam.frigateId}/notifications/${e.frigateEvent}/thumbnail.jpg")
+                    scaleType = ImageView.ScaleType.CENTER_CROP
                     background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(8).toFloat() }; clipToOutline = true
                 }, LinearLayout.LayoutParams(dp(64), dp(48)).apply { marginEnd = dp(12) })
                 else addView(TextView(this@MainActivity).apply { text = camIcon(e.sensor.kind); textSize = 20f; setPadding(0, 0, dp(12), 0) })
