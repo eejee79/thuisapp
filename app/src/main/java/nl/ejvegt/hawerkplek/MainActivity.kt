@@ -1902,7 +1902,9 @@ class MainActivity : Activity() {
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val video = androidx.media3.ui.PlayerView(this).apply {
-            useController = true; controllerShowTimeoutMs = 2_500
+            // Bediening alleen op verzoek: tik op het beeld om te tonen/verbergen
+            useController = true; controllerAutoShow = false; controllerHideOnTouch = true; controllerShowTimeoutMs = 3_000
+            hideController()
             resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
             setShutterBackgroundColor(Color.BLACK)
         }
