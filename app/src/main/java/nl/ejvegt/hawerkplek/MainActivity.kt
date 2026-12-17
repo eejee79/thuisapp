@@ -2308,6 +2308,21 @@ class MainActivity : Activity() {
                 "Frigate herkent alleen wat in zijn configuratie onder 'objects' staat (nu: personen)."
             textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(12), 0, 0)
         })
+        box.addView(TextView(this).apply {
+            text = "Vaste melding \"Thuisbasis let op je camera's\" verbergen…"
+            textSize = 14f; setTextColor(0xFF4FC3F7.toInt()); setPadding(0, dp(14), 0, dp(4))
+            isClickable = true
+            setOnClickListener {
+                // Android vereist de melding, maar je mag hem uitzetten: de bewaking blijft dan gewoon werken
+                CameraAlertService.channels(this@MainActivity)
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                        .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "camera_watch"))
+                }
+                Toast.makeText(this@MainActivity, "Zet \"Camera's bewaken\" uit; detectiemeldingen blijven komen", Toast.LENGTH_LONG).show()
+            }
+        })
         val dlg = SheetAlert(this).setTitle("Meldingen bij detectie")
             .setView(android.widget.ScrollView(this).apply { addView(box) })
             .setPositiveButton("Opslaan", null)
