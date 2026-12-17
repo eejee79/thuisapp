@@ -1852,43 +1852,91 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** Groot beeld op het hele scherm, ververst ongeveer elke seconde. Tik of veeg om te sluiten. */
+    /**
+     * Groot beeld op het hele scherm: echte live video via de HLS-stream van Home Assistant.
+     * Tot de video loopt (of als streamen niet lukt) een foto die elke seconde ververst. Tik om te sluiten.
+     */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun openCamFull(entity: String, name: String) {
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        val video = androidx.media3.ui.PlayerView(this).apply {
+            useController = false
+            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setShutterBackgroundColor(Color.BLACK)
+        }
+        root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val label = TextView(this).apply {
             text = "$name  ·  laden…"; textSize = 15f; setTextColor(Color.WHITE)
             setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
         }
         root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        root.setOnClickListener { camFullOpen = null; d.dismiss() }
+        val tapper = View(this).apply { isClickable = true }
+        root.addView(tapper, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        tapper.setOnClickListener { camFullOpen = null; d.dismiss() }
         d.setOnCancelListener { camFullOpen = null }
         d.setContentView(root)
         camFullOpen = entity to name
         var open = true
+        var live = false
         var busy = false
+        var player: androidx.media3.exoplayer.ExoPlayer? = null
         val fmt = java.text.SimpleDateFormat("HH:mm:ss", NL)
         val w = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        // Foto's zolang de video nog niet loopt
         val tick = object : Runnable {
             override fun run() {
-                if (!open) return
+                if (!open || live) return
                 if (!busy) {
                     busy = true
                     thread {
                         val bmp = runCatching { haBitmap("/api/camera_proxy/$entity", w) }.getOrNull()
                         runOnUiThread {
                             busy = false
-                            if (open && bmp != null) { img.setImageBitmap(bmp); label.text = "$name  ·  ${fmt.format(java.util.Date())}" }
-                            else if (open && bmp == null) label.text = "$name  ·  geen beeld"
+                            if (open && !live && bmp != null) img.setImageBitmap(bmp)
                         }
                     }
                 }
                 handler.postDelayed(this, 1_000)
             }
         }
-        d.setOnDismissListener { open = false }
+        // Live video starten
+        thread {
+            val base = haBase()
+            val r = runCatching { HaStats(base, haToken()).cameraStream(entity) }
+            runOnUiThread {
+                if (!open) return@runOnUiThread
+                r.onFailure { label.text = "$name  ·  geen live video (${it.message}), foto elke seconde" }
+                r.onSuccess { path ->
+                    val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
+                    player = p
+                    video.player = p
+                    p.volume = 0f
+                    p.addListener(object : androidx.media3.common.Player.Listener {
+                        override fun onRenderedFirstFrame() {
+                            live = true
+                            img.visibility = View.GONE
+                            label.text = "$name  ·  live"
+                        }
+                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                            if (live) { p.prepare(); return }   // even weggevallen: opnieuw
+                            label.text = "$name  ·  live video lukt niet (${error.errorCodeName}), foto elke seconde"
+                        }
+                    })
+                    val item = androidx.media3.common.MediaItem.Builder()
+                        .setUri(base + path)
+                        .setLiveConfiguration(androidx.media3.common.MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(2_000).build())
+                        .build()
+                    p.setMediaItem(item)
+                    p.playWhenReady = true
+                    p.prepare()
+                    label.text = "$name  ·  video starten…"
+                }
+            }
+        }
+        d.setOnDismissListener { open = false; player?.release(); player = null }
         d.show()
         handler.post(tick)
     }

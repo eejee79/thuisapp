@@ -55,6 +55,12 @@ class HaStats(private val baseUrl: String, private val token: String) {
         }
     }
 
+    /** Live videostream (HLS) van een camera: pad als /api/hls/<token>/master_playlist.m3u8 (zonder inlog te openen). */
+    fun cameraStream(entity: String): String {
+        val r = session(listOf(JSONObject().put("id", 1).put("type", "camera/stream").put("entity_id", entity).put("format", "hls")))
+        return r[1]?.optJSONObject("result")?.optString("url")?.takeIf { it.isNotEmpty() } ?: throw IOException("Geen stream")
+    }
+
     /** Alle statistieken met een totaal (energie, gas) en met een gemiddelde (prijs): id → eenheid. */
     fun listIds(): Map<String, String> {
         val r = session(listOf(JSONObject().put("id", 1).put("type", "recorder/list_statistic_ids")))
