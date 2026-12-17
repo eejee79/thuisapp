@@ -2240,12 +2240,15 @@ class MainActivity : Activity() {
             }
         }
         run {
-            val src = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
+            fun rtsp(name: String) = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
                 .setForceUseRtpTcp(true)          // TCP: geen haperingen door verloren UDP-pakketjes op wifi
                 .setTimeoutMs(5_000)
-                .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$stream"))
-            // Thuis: rechtstreeks uit Frigate (go2rtc). Lukt dat niet (buitenshuis): via Home Assistant.
-            startPlayer("Frigate", src) { e -> if (open && !live) viaHa(e) }
+                .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$name"))
+            // Thuis: rechtstreeks uit Frigate (go2rtc). Eerst de app-stream "<camera>_app" (geluid als Opus),
+            // dan de gewone stream; lukt dat niet (buitenshuis): via Home Assistant.
+            startPlayer("Frigate", rtsp("${stream}_app")) { _ ->
+                if (open && !live) startPlayer("Frigate", rtsp(stream)) { e -> if (open && !live) viaHa(e) }
+            }
         }
         d.setOnDismissListener { open = false; player?.release(); player = null }
         d.show()
