@@ -1688,7 +1688,8 @@ class MainActivity : Activity() {
         val tpl = """
             {%- set ns = namespace(out=[]) -%}
             {%- set only = integration_entities('frigate') -%}
-            {%- for c in states.camera if c.entity_id in only and 'birdseye' not in c.entity_id -%}
+            {%- set hide = ['camera.voortuin_pi'] -%}
+            {%- for c in states.camera if c.entity_id in only and 'birdseye' not in c.entity_id and c.entity_id not in hide -%}
               {%- set dev = device_id(c.entity_id) -%}
               {%- set s = namespace(l=[]) -%}
               {%- if dev -%}
