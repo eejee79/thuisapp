@@ -2199,7 +2199,7 @@ class MainActivity : Activity() {
                 override fun onRenderedFirstFrame() {
                     live = true
                     img.visibility = View.GONE
-                    label.text = "$name  ·  live ($how)$audioInfo"
+                    label.text = "$name  ·  live ($how)"
                 }
                 override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                     // Tijdelijk: laten zien of er geluid in de stream zit en of de telefoon het kan afspelen
@@ -2209,7 +2209,7 @@ class MainActivity : Activity() {
                         "${(f.sampleMimeType ?: f.codecs ?: "?").substringAfter('/')} ${f.sampleRate}Hz" +
                             (if (!g.isSupported) " (niet ondersteund)" else if (g.isSelected) " ✓" else "")
                     }
-                    if (live) label.text = "$name  ·  live ($how)$audioInfo"
+                    // (alleen intern bijgehouden; niet meer tonen)
                 }
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                     if (live) { p.prepare(); return }   // even weggevallen: opnieuw
@@ -2240,16 +2240,12 @@ class MainActivity : Activity() {
             }
         }
         run {
-            // De app-stream zet het geluid om (ffmpeg) en heeft een paar seconden nodig om op te starten
-            fun rtsp(name: String, timeout: Long = 5_000) = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
+            fun rtsp(name: String) = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
                 .setForceUseRtpTcp(true)          // TCP: geen haperingen door verloren UDP-pakketjes op wifi
-                .setTimeoutMs(timeout)
+                .setTimeoutMs(5_000)
                 .createMediaSource(androidx.media3.common.MediaItem.fromUri("rtsp://${frigateHost()}:8554/$name"))
-            // Thuis: rechtstreeks uit Frigate (go2rtc). Eerst de app-stream "<camera>_app" (geluid als Opus),
-            // dan de gewone stream; lukt dat niet (buitenshuis): via Home Assistant.
-            startPlayer("Frigate", rtsp("${stream}_app", 20_000)) { appErr ->
-                if (open && !live) startPlayer("Frigate zonder app-stream: $appErr", rtsp(stream)) { e -> if (open && !live) viaHa(e) }
-            }
+            // Thuis: rechtstreeks uit Frigate (go2rtc), beeld en geluid ongewijzigd. Lukt dat niet (buitenshuis): via Home Assistant.
+            startPlayer("Frigate", rtsp(stream)) { e -> if (open && !live) viaHa(e) }
         }
         d.setOnDismissListener { open = false; player?.release(); player = null }
         d.show()
