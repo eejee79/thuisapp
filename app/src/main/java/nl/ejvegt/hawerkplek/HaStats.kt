@@ -55,6 +55,9 @@ class HaStats(private val baseUrl: String, private val token: String) {
         }
     }
 
+    /** Eén willekeurig websocket-verzoek; geeft het antwoord (met "result") terug. */
+    fun ws(req: JSONObject): JSONObject = session(listOf(req.put("id", 1)))[1] ?: throw IOException("Geen antwoord")
+
     /** Live videostream (HLS) van een camera: pad als /api/hls/<token>/master_playlist.m3u8 (zonder inlog te openen). */
     fun cameraStream(entity: String): String {
         val r = session(listOf(JSONObject().put("id", 1).put("type", "camera/stream").put("entity_id", entity).put("format", "hls")))

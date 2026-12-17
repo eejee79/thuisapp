@@ -1544,7 +1544,8 @@ class MainActivity : Activity() {
 
     /** Eén camera (per apparaat): klein beeld van de lichte stream, groot beeld van de scherpe. */
     private class CamSensor(val id: String, val name: String, val kind: String, val on: Boolean)
-    private class Cam(val dev: String, val name: String, val thumb: String, val full: String, val sensors: List<CamSensor>)
+    private class Cam(val dev: String, val name: String, val thumb: String, val full: String, val sensors: List<CamSensor>,
+                      val frigateId: String = "", val frigateCam: String = "")
     private class CamCard(val img: ImageView, val sub: TextView)
     @Volatile private var cams: List<Cam> = emptyList()
     private val camCards = HashMap<String, CamCard>()
@@ -1694,12 +1695,14 @@ class MainActivity : Activity() {
                 {%- endfor -%}
               {%- endif -%}
               {%- set ns.out = ns.out + [{'id': c.entity_id, 'name': c.attributes.friendly_name or c.entity_id, 'dev': dev or c.entity_id,
-                   'devname': ((device_attr(dev, 'name_by_user') or device_attr(dev, 'name')) if dev else '') or '', 'state': c.state, 'sensors': s.l}] -%}
+                   'devname': ((device_attr(dev, 'name_by_user') or device_attr(dev, 'name')) if dev else '') or '', 'state': c.state, 'sensors': s.l,
+                   'cid': c.attributes.client_id or '', 'cname': c.attributes.camera_name or ''}] -%}
             {%- endfor -%}
             {{ ns.out | to_json }}
         """.trimIndent()
         val arr = JSONArray(haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()))
-        data class Raw(val id: String, val name: String, val dev: String, val devName: String, val sensors: List<CamSensor>, val ok: Boolean)
+        data class Raw(val id: String, val name: String, val dev: String, val devName: String, val sensors: List<CamSensor>, val ok: Boolean,
+                       val cid: String = "", val cname: String = "")
         val raws = (0 until arr.length()).map { arr.getJSONObject(it) }.map { o ->
             val ss = o.optJSONArray("sensors") ?: JSONArray()
             val sens = (0 until ss.length()).mapNotNull { i ->
@@ -1710,7 +1713,8 @@ class MainActivity : Activity() {
                 if (listOf("loss", "blind", "tamper", "audio", "alarm_local").any { it in id }) return@mapNotNull null
                 CamSensor(id, s.optString("name"), kind, s.optString("state") == "on")
             }
-            Raw(o.optString("id"), o.optString("name"), o.optString("dev"), o.optString("devname"), sens, o.optString("state") != "unavailable")
+            Raw(o.optString("id"), o.optString("name"), o.optString("dev"), o.optString("devname"), sens, o.optString("state") != "unavailable",
+                o.optString("cid"), o.optString("cname"))
         }
         val hidden = prefs().getString("cam_hidden", "")!!.split(',').filter { it.isNotEmpty() }.toSet()
         return raws.groupBy { it.dev }.mapNotNull { (dev, list) ->
@@ -1721,7 +1725,8 @@ class MainActivity : Activity() {
             val full = avail.firstOrNull { sharp.containsMatchIn(it.id) } ?: avail.firstOrNull { it !== thumb } ?: thumb
             val name = list.first().devName.ifEmpty { list.first().name }
             if (thumb.id in hidden) null
-            else Cam(dev, name, thumb.id, full.id, list.flatMap { it.sensors }.distinctBy { it.id })
+            else Cam(dev, name, thumb.id, full.id, list.flatMap { it.sensors }.distinctBy { it.id },
+                list.firstOrNull { it.cid.isNotEmpty() }?.cid ?: "", list.firstOrNull { it.cname.isNotEmpty() }?.cname ?: "")
         }.sortedBy { it.name.lowercase(NL) }
     }
 
@@ -1788,10 +1793,44 @@ class MainActivity : Activity() {
         }
     }
 
-    private class CamEvent(val time: Long, val cam: Cam, val sensor: CamSensor)
+    private class CamEvent(val time: Long, val cam: Cam, val sensor: CamSensor,
+                           val frigateEvent: String? = null, val hasClip: Boolean = false, val thumb: android.graphics.Bitmap? = null,
+                           val endTime: Long = 0L)
 
-    /** Detecties van de afgelopen 24 uur uit de HA-geschiedenis (persoon/voertuig/dier; beweging alleen zonder slimme sensoren). */
+    /** Frigate-gebeurtenissen (afgelopen 24 uur) via de Frigate-integratie in HA: met miniatuur, clip en snapshot. */
+    private fun loadFrigateEvents(): List<CamEvent>? {
+        val fc = cams.filter { it.frigateId.isNotEmpty() && it.frigateCam.isNotEmpty() }
+        if (fc.isEmpty()) return null
+        val after = System.currentTimeMillis() / 1000 - 24 * 3600
+        val out = ArrayList<CamEvent>()
+        fc.groupBy { it.frigateId }.forEach { (cid, list) ->
+            val res = HaStats(haBase(), haToken()).ws(JSONObject().put("type", "frigate/events/get").put("instance_id", cid)
+                .put("cameras", JSONArray(list.map { it.frigateCam })).put("after", after).put("limit", 40))
+            val arr = when (val r = res.opt("result")) {
+                is JSONArray -> r
+                is String -> JSONArray(r)
+                else -> JSONArray()
+            }
+            for (i in 0 until arr.length()) {
+                val e = arr.getJSONObject(i)
+                val cam = list.firstOrNull { it.frigateCam == e.optString("camera") } ?: continue
+                val label = e.optString("label")
+                val kind = camKind(label) ?: label
+                val thumb = e.optString("thumbnail").takeIf { it.isNotEmpty() }?.let { b ->
+                    runCatching { android.util.Base64.decode(b, android.util.Base64.DEFAULT).let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) } }.getOrNull()
+                }
+                val t = (e.optDouble("start_time", 0.0) * 1000).toLong()
+                out.add(CamEvent(t, cam, CamSensor("frigate:${e.optString("id")}", label, kind, false), e.optString("id"),
+                    e.optBoolean("has_clip"), thumb, (e.optDouble("end_time", 0.0).takeIf { !it.isNaN() } ?: 0.0).times(1000).toLong()))
+                cam.sensors.firstOrNull { it.kind == kind }?.let { s -> if ((camLastSeen[s.id] ?: 0L) < t) camLastSeen[s.id] = t }
+            }
+        }
+        return out.sortedByDescending { it.time }.take(40)
+    }
+
+    /** Detecties van de afgelopen 24 uur: uit Frigate als die er is, anders uit de HA-geschiedenis. */
     private fun loadCamEvents(): List<CamEvent> {
+        runCatching { loadFrigateEvents() }.getOrNull()?.let { return it }
         val pairs = cams.flatMap { c ->
             val smart = c.sensors.filter { it.kind != "beweging" }.ifEmpty { c.sensors }
             smart.map { c to it }
@@ -1832,7 +1871,11 @@ class MainActivity : Activity() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(10).toFloat() }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-                addView(TextView(this@MainActivity).apply { text = camIcon(e.sensor.kind); textSize = 20f; setPadding(0, 0, dp(12), 0) })
+                if (e.thumb != null) addView(ImageView(this@MainActivity).apply {
+                    setImageBitmap(e.thumb); scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(8).toFloat() }; clipToOutline = true
+                }, LinearLayout.LayoutParams(dp(64), dp(48)).apply { marginEnd = dp(12) })
+                else addView(TextView(this@MainActivity).apply { text = camIcon(e.sensor.kind); textSize = 20f; setPadding(0, 0, dp(12), 0) })
                 addView(TextView(this@MainActivity).apply {
                     text = "${e.sensor.kind.replaceFirstChar { it.uppercase() }}  ·  ${e.cam.name}"
                     textSize = 15f; setTextColor(Color.WHITE)
@@ -1843,9 +1886,68 @@ class MainActivity : Activity() {
                     textSize = 14f; setTextColor(0xFF9A9A9A.toInt())
                 })
                 isClickable = true
-                setOnClickListener { openCamFull(e.cam.full, e.cam.name) }
+                setOnClickListener { if (e.frigateEvent != null) openCamEvent(e) else openCamFull(e.cam.full, e.cam.name) }
             })
         }
+    }
+
+    /** Eén Frigate-gebeurtenis: de opgenomen clip (herhaalt), anders de snapshot. Tik om te sluiten. */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun openCamEvent(e: CamEvent) {
+        val id = e.frigateEvent ?: return
+        val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val video = androidx.media3.ui.PlayerView(this).apply {
+            useController = true; controllerShowTimeoutMs = 2_500
+            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+            setShutterBackgroundColor(Color.BLACK)
+        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
+        root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val fmt = java.text.SimpleDateFormat("EEE d MMM HH:mm:ss", NL)
+        val label = TextView(this).apply {
+            text = "${camIcon(e.sensor.kind)} ${e.sensor.kind}  ·  ${e.cam.name}  ·  ${fmt.format(java.util.Date(e.time))}"
+            textSize = 15f; setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
+        }
+        root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        val close = TextView(this).apply {
+            text = "✕"; textSize = 22f; setTextColor(Color.WHITE); setPadding(dp(18), dp(10), dp(18), dp(10)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
+            isClickable = true
+        }
+        root.addView(close, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END))
+        close.setOnClickListener { d.dismiss() }
+        img.setOnClickListener { d.dismiss() }
+        d.setContentView(root)
+        var player: androidx.media3.exoplayer.ExoPlayer? = null
+        d.setOnDismissListener { player?.release(); player = null }
+        // Snapshot als eerste beeld (en als er geen clip is)
+        e.thumb?.let { img.setImageBitmap(it) }
+        val base = haBase()
+        val notif = "/api/frigate/${e.cam.frigateId}/notifications/$id"
+        thread {
+            val snap = runCatching { haBitmap("$notif/snapshot.jpg", resources.displayMetrics.widthPixels) }.getOrNull()
+            runOnUiThread { if (snap != null && img.visibility == View.VISIBLE) img.setImageBitmap(snap) }
+        }
+        if (e.hasClip) {
+            val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
+            player = p
+            video.player = p
+            p.volume = 0f
+            p.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+            p.addListener(object : androidx.media3.common.Player.Listener {
+                override fun onRenderedFirstFrame() { img.visibility = View.GONE }
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    label.text = label.text.toString() + "  ·  clip niet beschikbaar"
+                }
+            })
+            // Clip wordt pas na afloop van de gebeurtenis compleet; nog bezig: even later opnieuw
+            p.setMediaItem(androidx.media3.common.MediaItem.fromUri("$base$notif/clip.mp4"))
+            p.playWhenReady = true
+            p.prepare()
+        } else label.text = label.text.toString() + "  ·  geen clip, alleen foto"
+        d.show()
     }
 
     private fun camMenu(c: Cam) = askHideCam(c)
