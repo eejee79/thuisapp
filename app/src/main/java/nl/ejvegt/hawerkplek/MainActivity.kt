@@ -905,6 +905,16 @@ class MainActivity : Activity() {
         handleInstallIntent(intent)
         handleSpotifyCallback(intent)
         handler.postDelayed({ handleCamLink(intent) }, 300)
+        // Gedraaid terwijl een camera groot open stond: weer openen
+        savedInstanceState?.getString("cam_full")?.let { e ->
+            val n = savedInstanceState.getString("cam_full_name") ?: "Camera"
+            handler.postDelayed({ if (!isFinishing) openCamFull(e, n) }, 200)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        camFullOpen?.let { outState.putString("cam_full", it.first); outState.putString("cam_full_name", it.second) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1528,6 +1538,9 @@ class MainActivity : Activity() {
     private lateinit var camStatus: TextView
     private lateinit var camNotifyBtn: TextView
     private lateinit var camEvents: LinearLayout
+    private val camPortraitOnly = mutableListOf<View>()
+    private var camFullOpen: Pair<String, String>? = null
+    private fun landscape() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
     /** Eén camera (per apparaat): klein beeld van de lichte stream, groot beeld van de scherpe. */
     private class CamSensor(val id: String, val name: String, val kind: String, val on: Boolean)
@@ -1588,12 +1601,18 @@ class MainActivity : Activity() {
         inner.addView(camStatus)
         camList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         inner.addView(camList)
-        inner.addView(TextView(this).apply {
+        val evTitle = TextView(this).apply {
             text = "Recente detecties"; textSize = 18f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
             setPadding(0, dp(18), 0, dp(6))
-        })
+        }
+        inner.addView(evTitle)
         camEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         inner.addView(camEvents)
+        camPortraitOnly.addAll(listOf(head, camStatus, evTitle, camEvents))
+        if (landscape()) {
+            camPortraitOnly.forEach { it.visibility = View.GONE }
+            inner.setPadding(0, 0, 0, 0)
+        }
         camPanel = ScrollView(this).apply { visibility = View.GONE; addView(inner) }
         content.addView(camPanel, content.indexOfChild(findViewById(R.id.settingsButton)),
             android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -1655,7 +1674,8 @@ class MainActivity : Activity() {
     private fun loadCams(): List<Cam> {
         val tpl = """
             {%- set ns = namespace(out=[]) -%}
-            {%- for c in states.camera -%}
+            {%- set skip = integration_entities('dahua') -%}
+            {%- for c in states.camera if c.entity_id not in skip -%}
               {%- set dev = device_id(c.entity_id) -%}
               {%- set s = namespace(l=[]) -%}
               {%- if dev -%}
@@ -1700,27 +1720,33 @@ class MainActivity : Activity() {
         if (camCards.keys != keep) {
             camList.removeAllViews(); camCards.clear()
             cams.forEach { c ->
+                val land = landscape()
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(16).toFloat() }
-                    setPadding(dp(10), dp(10), dp(10), dp(12))
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+                    if (land) setBackgroundColor(Color.BLACK)
+                    else background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(16).toFloat() }
+                    if (!land) setPadding(dp(10), dp(10), dp(10), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = if (land) dp(4) else dp(12) }
                     isClickable = true
                 }
                 val img = ImageView(this).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(0xFF000000.toInt())
-                    background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(12).toFloat() }
+                    // Staand: kaart 16:9; liggend: het hele beeld in de beschikbare hoogte
+                    scaleType = if (land) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+                    background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = if (land) 0f else dp(12).toFloat() }
                     clipToOutline = true
                 }
-                val w = resources.displayMetrics.widthPixels - dp(52)
-                card.addView(img, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, w * 9 / 16))
-                card.addView(TextView(this).apply {
+                val h = if (land) {
+                    // schermhoogte min de tabbladbalk (liggend op een telefoon) en de statusbalk
+                    val bar = (tabHa.parent as View).height.takeIf { it > 0 && !isTablet } ?: if (isTablet) 0 else dp(70)
+                    resources.displayMetrics.heightPixels - bar - dp(28)
+                } else (resources.displayMetrics.widthPixels - dp(52)) * 9 / 16
+                card.addView(img, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h))
+                val nameView = TextView(this).apply {
                     text = c.name; textSize = 18f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
                     setPadding(dp(4), dp(8), dp(4), 0)
-                })
+                }
                 val sub = TextView(this).apply { textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(dp(4), dp(2), dp(4), 0) }
-                card.addView(sub)
+                if (!land) { card.addView(nameView); card.addView(sub) }
                 card.setOnClickListener { openCamFull(c.full, c.name) }
                 card.setOnLongClickListener { askHideCam(c); true }
                 camList.addView(card)
@@ -1837,8 +1863,10 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
         }
         root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        root.setOnClickListener { d.dismiss() }
+        root.setOnClickListener { camFullOpen = null; d.dismiss() }
+        d.setOnCancelListener { camFullOpen = null }
         d.setContentView(root)
+        camFullOpen = entity to name
         var open = true
         var busy = false
         val fmt = java.text.SimpleDateFormat("HH:mm:ss", NL)
