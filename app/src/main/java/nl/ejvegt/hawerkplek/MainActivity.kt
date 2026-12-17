@@ -1598,10 +1598,17 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { showCamNotifySettings() }
         }
-        head.addView(camNotifyBtn)
         inner.addView(head)
-        camStatus = TextView(this).apply { textSize = 13f; setTextColor(0xFFB0B0B0.toInt()); setPadding(0, 0, 0, dp(6)) }
-        inner.addView(camStatus)
+        // Meldingen-knop onder de titel (rechtsboven staan de algemene knoppen van de app)
+        camStatus = TextView(this).apply {
+            textSize = 13f; setTextColor(0xFFB0B0B0.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(10))
+            addView(camStatus); addView(camNotifyBtn)
+        }
+        inner.addView(statusRow)
         camList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         inner.addView(camList)
         val evTitle = TextView(this).apply {
@@ -1611,7 +1618,7 @@ class MainActivity : Activity() {
         inner.addView(evTitle)
         camEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         inner.addView(camEvents)
-        camPortraitOnly.addAll(listOf(head, camStatus, evTitle, camEvents))
+        camPortraitOnly.addAll(listOf(head, statusRow, evTitle, camEvents))
         if (landscape()) {
             camPortraitOnly.forEach { it.visibility = View.GONE }
             inner.setPadding(0, 0, 0, 0)
