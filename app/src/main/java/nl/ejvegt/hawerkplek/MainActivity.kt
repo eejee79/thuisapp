@@ -935,6 +935,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopAllCamPlayers()
         installReceiver?.let { runCatching { unregisterReceiver(it) } }
         super.onDestroy()
     }
@@ -1207,6 +1208,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // Camerabeeld en -geluid nooit op de achtergrond laten doorspelen (o.a. kiosk: scherm uit/dimmen)
+        if (!isChangingConfigurations) stopAllCamPlayers() else camPlayers.toList().forEach { runCatching { it.release() } }.also { camPlayers.clear() }
         handler.removeCallbacks(kioskTick)
         updateKioskMotion(false)
         handler.removeCallbacks(poller)
@@ -1796,6 +1799,16 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Alle camera-videospelers en -vensters: altijd stoppen als de app niet meer op de voorgrond is. */
+    private val camPlayers = mutableSetOf<androidx.media3.exoplayer.ExoPlayer>()
+    private val camDialogs = mutableSetOf<Dialog>()
+    private fun stopAllCamPlayers() {
+        camPlayers.toList().forEach { runCatching { it.release() } }
+        camPlayers.clear()
+        camDialogs.toList().forEach { runCatching { it.dismiss() } }
+        camDialogs.clear()
+    }
+
     /** Geluid bij camerabeeld: standaard uit, één tik zet het aan (geldt zolang de app open is). */
     private var camSoundOn = false
     private fun soundButton(getPlayer: () -> androidx.media3.exoplayer.ExoPlayer?) = TextView(this).apply {
@@ -2079,7 +2092,8 @@ class MainActivity : Activity() {
         var player: androidx.media3.exoplayer.ExoPlayer? = null
         root.addView(soundButton { player }, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.END).apply { setMargins(0, dp(4), dp(64), 0) })
-        d.setOnDismissListener { player?.release(); player = null }
+        d.setOnDismissListener { camDialogs.remove(d); player?.let { camPlayers.remove(it); it.release() }; player = null }
+        camDialogs.add(d)
         // Snapshot als eerste beeld (en als er geen clip is)
         e.thumb?.let { img.setImageBitmap(it) }
         val base = haBase()
@@ -2090,6 +2104,7 @@ class MainActivity : Activity() {
         }
         if (e.hasClip) {
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
+            camPlayers.add(p)
             player = p
             video.player = p
             p.volume = if (camSoundOn) 1f else 0f
@@ -2188,7 +2203,9 @@ class MainActivity : Activity() {
             player?.release()
             // Kleine buffer: zo dicht mogelijk op live
             val lc = androidx.media3.exoplayer.DefaultLoadControl.Builder().setBufferDurationsMs(500, 4_000, 250, 500).build()
+            player?.let { camPlayers.remove(it) }
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).setLoadControl(lc).build()
+            camPlayers.add(p)
             player = p
             video.player = p
             p.volume = if (camSoundOn) 1f else 0f
@@ -2261,7 +2278,8 @@ class MainActivity : Activity() {
                 }
             }
         }
-        d.setOnDismissListener { open = false; player?.release(); player = null }
+        d.setOnDismissListener { open = false; camDialogs.remove(d); player?.let { camPlayers.remove(it); it.release() }; player = null }
+        camDialogs.add(d)
         d.show()
         handler.post(tick)
     }
@@ -2714,6 +2732,7 @@ class MainActivity : Activity() {
     }
 
     private fun selectTab(tab: Int) {
+        if (tab != TAB_CAM) stopAllCamPlayers()   // ander tabblad: geen camerageluid meer
         currentTab = tab
         settingsPanel.visibility = View.GONE
         val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel, camPanel)
