@@ -36,6 +36,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="thuisbasis" android:host="spotify-callback" />
             </intent-filter>
+            <!-- Geopend vanuit een cameramelding van Home Assistant -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="thuisbasis" android:host="camera" />
+            </intent-filter>
         </activity>
 
         <!-- Kioskmodus: Thuisbasis als startscherm (alleen aan als de gebruiker dat in ⚙ kiest) -->

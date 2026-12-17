@@ -149,6 +149,7 @@ class MainActivity : Activity() {
         const val TAB_DASH = 3
         const val TAB_MEDIA = 4
         const val TAB_NET = 5
+        const val TAB_CAM = 6
 
         /** Multimedia: Google TV-box (Android TV Remote-integratie). */
         const val MEDIA_REMOTE = "remote.googletv_box"
@@ -735,6 +736,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         buildNetTab()
+        buildCamTab()
         if (isTablet) applyTabletLayout()
 
         haPanel = findViewById(R.id.haPanel)
@@ -902,12 +904,14 @@ class MainActivity : Activity() {
         }
         handleInstallIntent(intent)
         handleSpotifyCallback(intent)
+        handler.postDelayed({ handleCamLink(intent) }, 300)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleInstallIntent(intent)
         handleSpotifyCallback(intent)
+        handleCamLink(intent)
     }
 
     /** Geopend via de update-melding: meteen controleren en bijwerken. */
@@ -1517,6 +1521,475 @@ class MainActivity : Activity() {
         })
     }
 
+    // ================= Camera's (via Home Assistant: Reolink, Dahua, en straks Frigate) =================
+    private lateinit var camPanel: View
+    private lateinit var tabCam: View
+    private lateinit var camList: LinearLayout
+    private lateinit var camStatus: TextView
+    private lateinit var camNotifyBtn: TextView
+    private lateinit var camEvents: LinearLayout
+
+    /** Eén camera (per apparaat): klein beeld van de lichte stream, groot beeld van de scherpe. */
+    private class CamSensor(val id: String, val name: String, val kind: String, val on: Boolean)
+    private class Cam(val dev: String, val name: String, val thumb: String, val full: String, val sensors: List<CamSensor>)
+    private class CamCard(val img: ImageView, val sub: TextView)
+    @Volatile private var cams: List<Cam> = emptyList()
+    private val camCards = HashMap<String, CamCard>()
+    @Volatile private var camBusy = false
+    private var camListAt = 0L
+    private var camEventsAt = 0L
+    private val camLastSeen = HashMap<String, Long>()   // sensor → laatste keer "aan"
+
+    /** Soort detectie uit de naam/het id van een sensor. Null = niet interessant. */
+    private fun camKind(text: String): String? {
+        val t = text.lowercase(NL)
+        return when {
+            listOf("person", "persoon", "human", "mens").any { it in t } -> "persoon"
+            listOf("vehicle", "voertuig", "auto ").any { it in t } -> "voertuig"
+            listOf("animal", "dier", "dog", "hond", "cat ", "kat", "bird", "vogel").any { it in t } -> "dier"
+            listOf("package", "pakket").any { it in t } -> "pakket"
+            listOf("motion", "beweging").any { it in t } -> "beweging"
+            else -> null
+        }
+    }
+    private fun camIcon(kind: String) = when (kind) { "persoon" -> "👤"; "voertuig" -> "🚗"; "dier" -> "🐾"; "pakket" -> "📦"; else -> "〰" }
+
+    private fun buildCamTab() {
+        val bar = findViewById<View>(R.id.tabHa).parent as LinearLayout
+        bar.addView(View(this).apply { setBackgroundColor(0xFF333333.toInt()) }, LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT))
+        tabCam = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            isClickable = true; isFocusable = true
+            addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_tab_cam); contentDescription = "Camera's" },
+                LinearLayout.LayoutParams(dp(34), dp(34)))
+            addView(TextView(this@MainActivity).apply { text = "Camera's"; textSize = 11f; setTextColor(Color.WHITE); setPadding(0, dp(2), 0, 0); gravity = Gravity.CENTER },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setOnClickListener { selectTab(TAB_CAM) }
+        }
+        bar.addView(tabCam, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+
+        val content = findViewById<View>(R.id.settingsButton).parent as ViewGroup
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, dp(12)) }
+        head.addView(TextView(this).apply {
+            text = "Camera's"; textSize = 28f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        camNotifyBtn = TextView(this).apply {
+            text = "🔔 Meldingen"; textSize = 14f; setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(0xFF2A2A2A.toInt()) }
+            isClickable = true
+            setOnClickListener { showCamNotifySettings() }
+        }
+        head.addView(camNotifyBtn)
+        inner.addView(head)
+        camStatus = TextView(this).apply { textSize = 13f; setTextColor(0xFFB0B0B0.toInt()); setPadding(0, 0, 0, dp(6)) }
+        inner.addView(camStatus)
+        camList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        inner.addView(camList)
+        inner.addView(TextView(this).apply {
+            text = "Recente detecties"; textSize = 18f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(18), 0, dp(6))
+        })
+        camEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        inner.addView(camEvents)
+        camPanel = ScrollView(this).apply { visibility = View.GONE; addView(inner) }
+        content.addView(camPanel, content.indexOfChild(findViewById(R.id.settingsButton)),
+            android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    /** Beeld van een HA-camera (camera_proxy), met dezelfde route/token als de rest. */
+    private fun haBitmap(path: String, maxW: Int): android.graphics.Bitmap? {
+        fun at(base: String): android.graphics.Bitmap? {
+            val c = URL(base + path).openConnection() as HttpURLConnection
+            try {
+                c.connectTimeout = 5_000; c.readTimeout = 10_000
+                c.setRequestProperty("Authorization", "Bearer ${haToken()}")
+                if (c.responseCode !in 200..299) return null
+                val bytes = c.inputStream.use { it.readBytes() }
+                val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                var sample = 1
+                while (o.outWidth / (sample * 2) >= maxW) sample *= 2
+                return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+            } finally { c.disconnect() }
+        }
+        val base = haBase()
+        return try { at(base) } catch (e: java.io.IOException) {
+            listOf(haLocalUrl(), haUrl()).firstOrNull { it.isNotEmpty() && it != base }?.let { runCatching { at(it) }.getOrNull() }
+        }
+    }
+
+    private fun refreshCams(force: Boolean) {
+        if (haToken().isEmpty()) { camStatus.text = "Vul de Home Assistant-gegevens in via ⚙"; return }
+        if (camBusy) return
+        camBusy = true
+        val now = System.currentTimeMillis()
+        val reloadList = force || cams.isEmpty() || now - camListAt > 15_000
+        val reloadEvents = force || now - camEventsAt > 60_000
+        thread {
+            try {
+                if (reloadList) {
+                    cams = loadCams(); camListAt = System.currentTimeMillis()
+                    runOnUiThread { showCams() }
+                }
+                if (reloadEvents) {
+                    val ev = loadCamEvents(); camEventsAt = System.currentTimeMillis()
+                    runOnUiThread { showCamEvents(ev); updateCamSubs() }
+                }
+                // Beelden verversen (klein, lichte stream)
+                val w = resources.displayMetrics.widthPixels
+                cams.forEach { c ->
+                    val bmp = runCatching { haBitmap("/api/camera_proxy/${c.thumb}", w) }.getOrNull()
+                    if (bmp != null) runOnUiThread { camCards[c.dev]?.img?.setImageBitmap(bmp) }
+                }
+                runOnUiThread { camStatus.text = if (cams.isEmpty()) "Geen camera's gevonden in Home Assistant" else haRouteLabel() }
+            } catch (e: Exception) {
+                runOnUiThread { camStatus.text = "Geen verbinding:\n${e.message ?: e.javaClass.simpleName}" }
+            } finally { camBusy = false }
+        }
+    }
+
+    /** Alle camera's in HA, per apparaat samengevoegd, met hun detectiesensoren. */
+    private fun loadCams(): List<Cam> {
+        val tpl = """
+            {%- set ns = namespace(out=[]) -%}
+            {%- for c in states.camera -%}
+              {%- set dev = device_id(c.entity_id) -%}
+              {%- set s = namespace(l=[]) -%}
+              {%- if dev -%}
+                {%- for e in device_entities(dev) if e.startswith('binary_sensor.') -%}
+                  {%- set s.l = s.l + [{'id': e, 'name': state_attr(e, 'friendly_name') or e, 'dc': state_attr(e, 'device_class') or '', 'state': states(e)}] -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- set ns.out = ns.out + [{'id': c.entity_id, 'name': c.attributes.friendly_name or c.entity_id, 'dev': dev or c.entity_id,
+                   'devname': ((device_attr(dev, 'name_by_user') or device_attr(dev, 'name')) if dev else '') or '', 'state': c.state, 'sensors': s.l}] -%}
+            {%- endfor -%}
+            {{ ns.out | to_json }}
+        """.trimIndent()
+        val arr = JSONArray(haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()))
+        data class Raw(val id: String, val name: String, val dev: String, val devName: String, val sensors: List<CamSensor>, val ok: Boolean)
+        val raws = (0 until arr.length()).map { arr.getJSONObject(it) }.map { o ->
+            val ss = o.optJSONArray("sensors") ?: JSONArray()
+            val sens = (0 until ss.length()).mapNotNull { i ->
+                val s = ss.getJSONObject(i)
+                val id = s.optString("id")
+                // Alleen echte detecties (geen "video verloren", "sabotage" e.d.)
+                val kind = camKind(id + " " + s.optString("name") + " " + s.optString("dc")) ?: return@mapNotNull null
+                if (listOf("loss", "blind", "tamper", "audio", "alarm_local").any { it in id }) return@mapNotNull null
+                CamSensor(id, s.optString("name"), kind, s.optString("state") == "on")
+            }
+            Raw(o.optString("id"), o.optString("name"), o.optString("dev"), o.optString("devname"), sens, o.optString("state") != "unavailable")
+        }
+        val hidden = prefs().getString("cam_hidden", "")!!.split(',').filter { it.isNotEmpty() }.toSet()
+        return raws.groupBy { it.dev }.mapNotNull { (dev, list) ->
+            val avail = list.filter { it.ok }.ifEmpty { list }
+            val light = Regex("sub|vloeiend|fluent|low|klein")
+            val sharp = Regex("main|helder|clear|high|hoofd")
+            val thumb = avail.firstOrNull { light.containsMatchIn(it.id) } ?: avail.first()
+            val full = avail.firstOrNull { sharp.containsMatchIn(it.id) } ?: avail.firstOrNull { it !== thumb } ?: thumb
+            val name = list.first().devName.ifEmpty { list.first().name }
+            if (thumb.id in hidden) null
+            else Cam(dev, name, thumb.id, full.id, list.flatMap { it.sensors }.distinctBy { it.id })
+        }.sortedBy { it.name.lowercase(NL) }
+    }
+
+    private fun showCams() {
+        val keep = cams.map { it.dev }.toSet()
+        if (camCards.keys != keep) {
+            camList.removeAllViews(); camCards.clear()
+            cams.forEach { c ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(16).toFloat() }
+                    setPadding(dp(10), dp(10), dp(10), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+                    isClickable = true
+                }
+                val img = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(0xFF000000.toInt())
+                    background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(12).toFloat() }
+                    clipToOutline = true
+                }
+                val w = resources.displayMetrics.widthPixels - dp(52)
+                card.addView(img, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, w * 9 / 16))
+                card.addView(TextView(this).apply {
+                    text = c.name; textSize = 18f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(4), dp(8), dp(4), 0)
+                })
+                val sub = TextView(this).apply { textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(dp(4), dp(2), dp(4), 0) }
+                card.addView(sub)
+                card.setOnClickListener { openCamFull(c.full, c.name) }
+                card.setOnLongClickListener { askHideCam(c); true }
+                camList.addView(card)
+                camCards[c.dev] = CamCard(img, sub)
+            }
+        }
+        updateCamSubs()
+    }
+
+    /** Onder elk beeld: wat er nu gedetecteerd wordt, anders de laatste detectie. */
+    private fun updateCamSubs() {
+        val fmt = java.text.SimpleDateFormat("HH:mm", NL)
+        val day = java.text.SimpleDateFormat("EEE HH:mm", NL)
+        cams.forEach { c ->
+            val card = camCards[c.dev] ?: return@forEach
+            val smart = c.sensors.filter { it.kind != "beweging" }.ifEmpty { c.sensors }
+            val now = smart.filter { it.on }
+            if (now.isNotEmpty()) {
+                card.sub.text = now.joinToString("  ") { "${camIcon(it.kind)} ${it.kind}" } + "  ·  nu"
+                card.sub.setTextColor(0xFFEF5350.toInt())
+            } else {
+                val last = smart.mapNotNull { s -> camLastSeen[s.id]?.let { s to it } }.maxByOrNull { it.second }
+                card.sub.setTextColor(0xFF9A9A9A.toInt())
+                card.sub.text = last?.let { (s, t) ->
+                    val today = android.text.format.DateUtils.isToday(t)
+                    "Laatst: ${camIcon(s.kind)} ${s.kind} om ${(if (today) fmt else day).format(java.util.Date(t))}"
+                } ?: if (smart.isEmpty()) "Geen detectiesensoren" else "Geen detecties in de afgelopen 24 uur"
+            }
+        }
+    }
+
+    private class CamEvent(val time: Long, val cam: Cam, val sensor: CamSensor)
+
+    /** Detecties van de afgelopen 24 uur uit de HA-geschiedenis (persoon/voertuig/dier; beweging alleen zonder slimme sensoren). */
+    private fun loadCamEvents(): List<CamEvent> {
+        val pairs = cams.flatMap { c ->
+            val smart = c.sensors.filter { it.kind != "beweging" }.ifEmpty { c.sensors }
+            smart.map { c to it }
+        }
+        if (pairs.isEmpty()) return emptyList()
+        val start = java.time.Instant.now().minus(java.time.Duration.ofHours(24))
+        val ids = pairs.joinToString(",") { it.second.id }
+        val arr = JSONArray(haRequest("GET", "/api/history/period/${start}?filter_entity_id=$ids&minimal_response&no_attributes", null))
+        val out = ArrayList<CamEvent>()
+        for (i in 0 until arr.length()) {
+            val list = arr.getJSONArray(i)
+            if (list.length() == 0) continue
+            val id = list.getJSONObject(0).optString("entity_id")
+            val (cam, sensor) = pairs.firstOrNull { it.second.id == id } ?: continue
+            for (k in 0 until list.length()) {
+                val s = list.getJSONObject(k)
+                if (s.optString("state") != "on") continue
+                val t = runCatching { OffsetDateTime.parse(s.optString("last_changed")).toInstant().toEpochMilli() }.getOrNull() ?: continue
+                if (k == 0 && t <= start.toEpochMilli() + 1_000) continue   // stond al aan bij het begin
+                out.add(CamEvent(t, cam, sensor))
+                if ((camLastSeen[id] ?: 0L) < t) camLastSeen[id] = t
+            }
+        }
+        return out.sortedByDescending { it.time }.take(40)
+    }
+
+    private fun showCamEvents(ev: List<CamEvent>) {
+        camEvents.removeAllViews()
+        if (ev.isEmpty()) {
+            camEvents.addView(TextView(this).apply { text = "Geen detecties in de afgelopen 24 uur"; textSize = 14f; setTextColor(0xFF9A9A9A.toInt()) })
+            return
+        }
+        val fmt = java.text.SimpleDateFormat("HH:mm", NL)
+        val day = java.text.SimpleDateFormat("EEE HH:mm", NL)
+        ev.forEach { e ->
+            camEvents.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(10).toFloat() }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                addView(TextView(this@MainActivity).apply { text = camIcon(e.sensor.kind); textSize = 20f; setPadding(0, 0, dp(12), 0) })
+                addView(TextView(this@MainActivity).apply {
+                    text = "${e.sensor.kind.replaceFirstChar { it.uppercase() }}  ·  ${e.cam.name}"
+                    textSize = 15f; setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = (if (android.text.format.DateUtils.isToday(e.time)) fmt else day).format(java.util.Date(e.time))
+                    textSize = 14f; setTextColor(0xFF9A9A9A.toInt())
+                })
+                isClickable = true
+                setOnClickListener { openCamFull(e.cam.full, e.cam.name) }
+            })
+        }
+    }
+
+    private fun askHideCam(c: Cam) {
+        val hidden = prefs().getString("cam_hidden", "")!!.split(',').filter { it.isNotEmpty() }
+        val allHidden = hidden.isNotEmpty()
+        SheetAlert(this).setTitle(c.name)
+            .setMessage("Deze camera verbergen in Thuisbasis?" + if (allHidden) "\n\nVerborgen camera's komen terug via \"Alles tonen\"." else "")
+            .setPositiveButton("Verbergen") { _, _ ->
+                prefs().edit().putString("cam_hidden", (hidden + c.thumb).distinct().joinToString(",")).apply()
+                refreshCams(true)
+            }
+            .apply { if (allHidden) setNeutralButton("Alles tonen") { _, _ -> prefs().edit().remove("cam_hidden").apply(); refreshCams(true) } }
+            .setNegativeButton("Annuleren", null)
+            .show()
+    }
+
+    /** Groot beeld op het hele scherm, ververst ongeveer elke seconde. Tik of veeg om te sluiten. */
+    private fun openCamFull(entity: String, name: String) {
+        val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val label = TextView(this).apply {
+            text = "$name  ·  laden…"; textSize = 15f; setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
+        }
+        root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        root.setOnClickListener { d.dismiss() }
+        d.setContentView(root)
+        var open = true
+        var busy = false
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss", NL)
+        val w = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        val tick = object : Runnable {
+            override fun run() {
+                if (!open) return
+                if (!busy) {
+                    busy = true
+                    thread {
+                        val bmp = runCatching { haBitmap("/api/camera_proxy/$entity", w) }.getOrNull()
+                        runOnUiThread {
+                            busy = false
+                            if (open && bmp != null) { img.setImageBitmap(bmp); label.text = "$name  ·  ${fmt.format(java.util.Date())}" }
+                            else if (open && bmp == null) label.text = "$name  ·  geen beeld"
+                        }
+                    }
+                }
+                handler.postDelayed(this, 1_000)
+            }
+        }
+        d.setOnDismissListener { open = false }
+        d.show()
+        handler.post(tick)
+    }
+
+    /** Thuisbasis geopend via een melding: thuisbasis://camera/<camera-entiteit> */
+    private fun handleCamLink(intent: Intent?) {
+        val u = intent?.data ?: return
+        if (u.scheme != "thuisbasis" || u.host != "camera") return
+        intent.data = null
+        selectTab(TAB_CAM)
+        val ent = u.lastPathSegment ?: return
+        val cam = cams.firstOrNull { it.thumb == ent || it.full == ent }
+        openCamFull(cam?.full ?: ent, cam?.name ?: "Camera")
+    }
+
+    // ---------- Meldingen bij detectie (HA-automatisering → HA-app op de telefoon) ----------
+    private val CAM_AUTOMATION_ID = "thuisbasis_camera_meldingen"
+    private val CAM_AUTOMATION_ENTITY = "automation.thuisbasis_camera_meldingen"
+
+    private fun showCamNotifySettings() {
+        camNotifyBtn.text = "🔔 …"
+        thread {
+            val r = runCatching {
+                val svc = JSONArray(haRequest("GET", "/api/services", null))
+                val phones = (0 until svc.length()).map { svc.getJSONObject(it) }.firstOrNull { it.optString("domain") == "notify" }
+                    ?.optJSONObject("services")?.keys()?.asSequence()?.filter { it.startsWith("mobile_app_") }?.toList().orEmpty()
+                val cfg = runCatching { JSONObject(haRequest("GET", "/api/config/automation/config/$CAM_AUTOMATION_ID", null)) }.getOrNull()
+                val on = stateOf(CAM_AUTOMATION_ENTITY)?.optString("state") == "on"
+                Triple(phones, cfg, on)
+            }
+            runOnUiThread {
+                camNotifyBtn.text = "🔔 Meldingen"
+                r.onFailure { Toast.makeText(this, "Mislukt: ${it.message}", Toast.LENGTH_LONG).show() }
+                r.onSuccess { (phones, cfg, on) -> camNotifyDialog(phones, cfg, on) }
+            }
+        }
+    }
+
+    private fun camNotifyDialog(phones: List<String>, cfg: JSONObject?, on: Boolean) {
+        if (phones.isEmpty()) {
+            SheetAlert(this).setTitle("Meldingen bij detectie")
+                .setMessage("Er is geen telefoon met de Home Assistant-app gevonden. Installeer de HA-app op je telefoon en log in; daarna kun je hier meldingen aanzetten.")
+                .setPositiveButton("OK", null).show()
+            return
+        }
+        val desc = cfg?.optString("description").orEmpty()
+        val curPhones = Regex("phones=([a-z0-9_,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet() ?: setOf(phones.first())
+        val curKinds = Regex("kinds=([a-z,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet() ?: setOf("persoon", "voertuig")
+        val curCams = Regex("cams=([a-z0-9_.,]+)").find(desc)?.groupValues?.get(1)?.split(',')?.toSet()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), dp(4)) }
+        fun label(t: String) = TextView(this).apply { text = t; textSize = 13f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(12), 0, dp(4)) }
+        fun check(t: String, c: Boolean) = android.widget.CheckBox(this).apply { text = t; isChecked = c; setTextColor(Color.WHITE) }
+        val enable = android.widget.Switch(this).apply { text = "Meldingen aan"; isChecked = on && cfg != null; setTextColor(Color.WHITE); textSize = 16f }
+        box.addView(enable)
+        box.addView(label("Bij"))
+        val kinds = listOf("persoon", "voertuig", "dier", "pakket", "beweging").filter { k -> cams.any { c -> c.sensors.any { it.kind == k } } }
+        val kindBoxes = kinds.map { k -> k to check("${camIcon(k)}  ${k.replaceFirstChar { it.uppercase() }}", k in curKinds).also { box.addView(it) } }
+        box.addView(label("Camera's"))
+        val camBoxes = cams.map { c -> c to check(c.name, curCams?.contains(c.thumb) ?: true).also { box.addView(it) } }
+        box.addView(label("Naar telefoon"))
+        val phoneBoxes = phones.map { p -> p to check(p.removePrefix("mobile_app_").replace('_', ' '), p in curPhones).also { box.addView(it) } }
+        box.addView(TextView(this).apply {
+            text = "Home Assistant stuurt de melding met een foto via de HA-app, ook als je niet thuis bent. " +
+                "Een tik op de melding opent de camera in Thuisbasis. Hooguit één melding per minuut."
+            textSize = 12f; setTextColor(0xFF9A9A9A.toInt()); setPadding(0, dp(12), 0, 0)
+        })
+        val dlg = SheetAlert(this).setTitle("Meldingen bij detectie")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Opslaan", null)
+            .setNegativeButton("Annuleren", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val selKinds = kindBoxes.filter { it.second.isChecked }.map { it.first }
+                val selCams = camBoxes.filter { it.second.isChecked }.map { it.first }
+                val selPhones = phoneBoxes.filter { it.second.isChecked }.map { it.first }
+                if (enable.isChecked && (selKinds.isEmpty() || selCams.isEmpty() || selPhones.isEmpty())) {
+                    Toast.makeText(this, "Kies minstens één soort, camera en telefoon", Toast.LENGTH_SHORT).show(); return@setOnClickListener
+                }
+                dlg.dismiss()
+                saveCamNotify(enable.isChecked, selKinds, selCams, selPhones)
+            }
+        }
+        dlg.show()
+    }
+
+    private fun saveCamNotify(enabled: Boolean, kinds: List<String>, sel: List<Cam>, phones: List<String>) {
+        thread {
+            val r = runCatching {
+                if (!enabled) {
+                    quietService("automation/turn_off", JSONObject().put("entity_id", CAM_AUTOMATION_ENTITY))
+                    return@runCatching "Meldingen uit"
+                }
+                // Sensor → camera (voor de foto in de melding) en → naam (voor de titel)
+                val map = JSONObject(); val names = JSONObject(); val kindOf = JSONObject()
+                val sensors = sel.flatMap { c -> c.sensors.filter { it.kind in kinds }.map { c to it } }
+                if (sensors.isEmpty()) throw Exception("Geen passende sensoren bij deze camera's")
+                sensors.forEach { (c, s) -> map.put(s.id, c.thumb); names.put(s.id, c.name); kindOf.put(s.id, s.kind) }
+                val notifyData = JSONObject()
+                    .put("title", "{{ names[trigger.entity_id] }}")
+                    .put("message", "{{ kinds[trigger.entity_id] | capitalize }} gedetecteerd om {{ now().strftime('%H:%M') }}")
+                    .put("data", JSONObject()
+                        .put("image", "/api/camera_proxy/{{ cams[trigger.entity_id] }}")
+                        .put("clickAction", "thuisbasis://camera/{{ cams[trigger.entity_id] }}")
+                        .put("tag", "camera-{{ cams[trigger.entity_id] }}")
+                        .put("channel", "Camera")
+                        .put("importance", "high"))
+                val actions = JSONArray()
+                phones.forEach { p -> actions.put(JSONObject().put("action", "notify.$p").put("data", notifyData)) }
+                actions.put(JSONObject().put("delay", JSONObject().put("seconds", 60)))   // hooguit één per minuut
+                val cfg = JSONObject()
+                    .put("id", CAM_AUTOMATION_ID)
+                    .put("alias", "Thuisbasis camerameldingen")
+                    .put("description", "Ingesteld in de Thuisbasis-app. kinds=${kinds.joinToString(",")} cams=${sel.joinToString(",") { it.thumb }} phones=${phones.joinToString(",")}")
+                    .put("mode", "single")
+                    .put("max_exceeded", "silent")
+                    .put("triggers", JSONArray().put(JSONObject().put("trigger", "state")
+                        .put("entity_id", JSONArray(sensors.map { it.second.id })).put("from", "off").put("to", "on")))
+                    .put("variables", JSONObject().put("cams", map).put("names", names).put("kinds", kindOf))
+                    .put("actions", actions)
+                haRequest("POST", "/api/config/automation/config/$CAM_AUTOMATION_ID", cfg.toString())
+                Thread.sleep(1_200)
+                haRequest("POST", "/api/services/automation/turn_on", JSONObject().put("entity_id", CAM_AUTOMATION_ENTITY).toString())
+                "Meldingen aan"
+            }
+            runOnUiThread { Toast.makeText(this, r.getOrElse { "Opslaan mislukt: ${it.message}" }, Toast.LENGTH_LONG).show() }
+        }
+    }
+
     // ---- Gezien-status rechtstreeks uit de gedeelde Kodi-database op de NAS (kleine dienst op de Mint-pc) ----
     private fun nasWatchedConfigured() = (prefs().getString("kodi_lib_token", "") ?: "").isNotBlank()
     @Volatile private var nasWatchedCache: Map<String, Triple<Int, Double, Double>>? = null
@@ -1802,8 +2275,8 @@ class MainActivity : Activity() {
 
     // ---------- Welke tabbladen zichtbaar zijn ----------
     /** Volgorde zoals in de balk: (tab-nummer, naam). */
-    private fun tabOrder() = listOf(TAB_DASH to "Klimaat & energie", TAB_MEDIA to "Multimedia", 0 to "Lampen", 1 to "Proxmox", 2 to "Škoda", TAB_NET to "Netwerk")
-    private fun tabView(t: Int): View = when (t) { 0 -> tabHa; 1 -> tabPve; 2 -> tabFritz; TAB_DASH -> tabDash; TAB_NET -> tabNet; else -> tabMedia }
+    private fun tabOrder() = listOf(TAB_DASH to "Klimaat & energie", TAB_MEDIA to "Multimedia", 0 to "Lampen", 1 to "Proxmox", 2 to "Škoda", TAB_NET to "Netwerk", TAB_CAM to "Camera's")
+    private fun tabView(t: Int): View = when (t) { 0 -> tabHa; 1 -> tabPve; 2 -> tabFritz; TAB_DASH -> tabDash; TAB_NET -> tabNet; TAB_CAM -> tabCam; else -> tabMedia }
     private fun hiddenTabs(): Set<Int> = prefs().getString("hidden_tabs", "")!!.split(',').mapNotNull { it.toIntOrNull() }.toSet()
     private fun visibleTabs(): List<Int> = tabOrder().map { it.first }.filter { it !in hiddenTabs() }.ifEmpty { listOf(TAB_DASH) }
 
@@ -1849,8 +2322,8 @@ class MainActivity : Activity() {
     private fun selectTab(tab: Int) {
         currentTab = tab
         settingsPanel.visibility = View.GONE
-        val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel)
-        val tabs = listOf(tabHa, tabPve, tabFritz, tabDash, tabMedia, tabNet)
+        val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel, camPanel)
+        val tabs = listOf(tabHa, tabPve, tabFritz, tabDash, tabMedia, tabNet, tabCam)
         panels.forEachIndexed { i, p -> p.visibility = if (i == tab) View.VISIBLE else View.GONE }
         tabs.forEachIndexed { i, t ->
             t.alpha = if (i == tab) 1f else 0.35f
@@ -1867,6 +2340,7 @@ class MainActivity : Activity() {
             TAB_DASH -> refreshDashboard()
             TAB_MEDIA -> refreshMedia()
             TAB_NET -> refreshNet(force)
+            TAB_CAM -> refreshCams(force)
             else -> refreshCar()
         }
     }
