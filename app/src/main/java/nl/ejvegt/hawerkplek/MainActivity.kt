@@ -106,6 +106,8 @@ class MainActivity : Activity() {
             "Overloop" to listOf("~overloop"),
             // Slimme stekker (switch); lege titel = de naam uit Home Assistant
             "" to listOf("switch.tz3000_gvn91tmx_ts011f"),
+            // Buitenstopcontact (switch) met de lichtslang
+            "Lichtslang voortuin" to listOf("switch.outdoor_stopcontact_socket_1"),
         )
 
         /** Dashboard: entiteiten in Home Assistant. */
