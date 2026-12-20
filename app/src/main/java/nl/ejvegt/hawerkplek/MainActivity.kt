@@ -4752,19 +4752,40 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Na een opdracht: wat de auto zou moeten doen, en tot wanneer we daarop wachten. Home Assistant hoort pas
+     * na een paar minuten van de auto of de airco echt aan staat; tot dan niet terugspringen naar "uit".
+     */
+    private var preheatPending: Boolean? = null
+    private var preheatPendingUntil = 0L
+    private var preheatErrUntil = 0L
+
     private fun togglePreheat() {
         val e = carClimateEntity ?: return
         val turnOn = !preheatOn
         preheatInfo.text = if (turnOn) "Opdracht naar de auto sturen…" else "Airco uitzetten…"
         thread {
             val r = runCatching {
-                if (turnOn) haRequest("POST", "/api/services/climate/set_temperature", JSONObject().put("entity_id", e)
-                    .put("temperature", preheatTempPref()).put("hvac_mode", "heat_cool").toString())
-                else haRequest("POST", "/api/services/climate/set_hvac_mode", JSONObject().put("entity_id", e).put("hvac_mode", "off").toString())
+                if (turnOn) {
+                    // Eerst alleen de temperatuur onthouden (stuurt nog niets), dan één startopdracht.
+                    // (Beide tegelijk liet de integratie twee startopdrachten vlak na elkaar sturen.)
+                    haRequest("POST", "/api/services/climate/set_temperature", JSONObject().put("entity_id", e)
+                        .put("temperature", preheatTempPref()).toString())
+                    haRequest("POST", "/api/services/climate/set_hvac_mode", JSONObject().put("entity_id", e).put("hvac_mode", "heat_cool").toString())
+                } else haRequest("POST", "/api/services/climate/set_hvac_mode", JSONObject().put("entity_id", e).put("hvac_mode", "off").toString())
             }
             runOnUiThread {
-                if (r.isSuccess) showPreheat(turnOn, null)
-                else preheatInfo.text = "Mislukt: ${r.exceptionOrNull()?.message ?: "onbekende fout"}"
+                if (r.isSuccess) {
+                    preheatPending = turnOn
+                    preheatPendingUntil = System.currentTimeMillis() + 5 * 60_000L
+                    showPreheat(turnOn, null)
+                    preheatInfo.text = if (turnOn) "Opdracht verstuurd · de auto bevestigt binnen een paar minuten"
+                        else "Opdracht verstuurd · airco gaat uit"
+                } else {
+                    preheatErrUntil = System.currentTimeMillis() + 60_000L
+                    val msg = r.exceptionOrNull()?.message ?: "onbekende fout"
+                    preheatInfo.text = "Mislukt: " + Regex("\"message\"\\s*:\\s*\"([^\"]+)\"").find(msg)?.groupValues?.get(1).let { it ?: msg }
+                }
             }
         }
     }
@@ -5922,7 +5943,16 @@ class MainActivity : Activity() {
                 showCharge(limit, sk.battery?.let { JSONObject().put("state", it.toString()) } ?: bat); showCarPrices(price)
                 // Voorverwarmen alleen tonen als de integratie een airco heeft
                 preheatRow.visibility = if (clim == null || clim.optString("state") == "unavailable") View.GONE else View.VISIBLE
-                if (clim != null) showPreheat(clim.optString("state").let { it != "off" && it != "unavailable" }, aircoLeft)
+                if (clim != null) {
+                    val haOn = clim.optString("state").let { it != "off" && it != "unavailable" }
+                    val now = System.currentTimeMillis()
+                    val pend = preheatPending
+                    when {
+                        now < preheatErrUntil -> {}   // foutmelding laten staan
+                        pend != null && now < preheatPendingUntil && haOn != pend -> {}   // wachten op de auto
+                        else -> { preheatPending = null; showPreheat(haOn, aircoLeft) }
+                    }
+                }
                 if (clim != null) { preheatPlan = plan; showSkodaTimers(skTimers) }
             }
             val auto = stateOf(CAR_AUTOMATION_ENTITY)
