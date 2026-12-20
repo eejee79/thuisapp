@@ -2064,16 +2064,13 @@ class MainActivity : Activity() {
         val id = e.frigateEvent ?: return
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val video = androidx.media3.ui.PlayerView(this).apply {
-            // Bediening alleen op verzoek: tik op het beeld om te tonen/verbergen
-            useController = true; controllerAutoShow = false; controllerHideOnTouch = true; controllerShowTimeoutMs = 3_000
-            hideController()
-            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-            setShutterBackgroundColor(Color.BLACK)
-        }
+        // Bediening alleen op verzoek: tik op het beeld om te tonen/verbergen; knijpen/dubbeltik = zoomen
+        val controls = androidx.media3.ui.PlayerControlView(this).apply { showTimeoutMs = 3_000; hide() }
+        val video = ZoomVideoView(this) { if (controls.isVisible) controls.hide() else controls.show() }
         val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(controls, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         val fmt = java.text.SimpleDateFormat("EEE d MMM HH:mm:ss", NL)
         val label = TextView(this).apply {
             text = "${camIcon(e.sensor.kind)} ${e.sensor.kind}  ·  ${e.cam.name}  ·  ${fmt.format(java.util.Date(e.time))}"
@@ -2106,7 +2103,7 @@ class MainActivity : Activity() {
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).build()
             camPlayers.add(p)
             player = p
-            video.player = p
+            video.attach(p); controls.player = p
             p.volume = if (camSoundOn) 1f else 0f
             p.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
             p.addListener(object : androidx.media3.common.Player.Listener {
@@ -2150,11 +2147,8 @@ class MainActivity : Activity() {
     private fun openCamFull(entity: String, name: String) {
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val video = androidx.media3.ui.PlayerView(this).apply {
-            useController = false
-            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-            setShutterBackgroundColor(Color.BLACK)
-        }
+        // Eén tik sluit; knijpen/slepen/dubbeltik = zoomen
+        val video = ZoomVideoView(this) { camFullOpen = null; d.dismiss() }
         root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -2163,9 +2157,6 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
         }
         root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        val tapper = View(this).apply { isClickable = true }
-        root.addView(tapper, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        tapper.setOnClickListener { camFullOpen = null; d.dismiss() }
         var livePlayer: () -> androidx.media3.exoplayer.ExoPlayer? = { null }
         root.addView(soundButton { livePlayer() }, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(20), dp(40)) })
@@ -2207,7 +2198,7 @@ class MainActivity : Activity() {
             val p = androidx.media3.exoplayer.ExoPlayer.Builder(this).setLoadControl(lc).build()
             camPlayers.add(p)
             player = p
-            video.player = p
+            video.attach(p)
             p.volume = if (camSoundOn) 1f else 0f
             p.setAudioAttributes(androidx.media3.common.AudioAttributes.Builder()
                 .setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), false)
