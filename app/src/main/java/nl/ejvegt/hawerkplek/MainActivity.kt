@@ -7984,6 +7984,11 @@ class MainActivity : Activity() {
         StreamSvc("hbo", "HBO Max", "1899|384", 0xFF2E5BFF.toInt(), "com.wbd.stream"),
         StreamSvc("videoland", "Videoland", "72", 0xFFE4007C.toInt(), "nl.rtl.videoland.v2"),
     )
+    /** Talen die je in Films & series kunt verbergen (oorspronkelijke taal van de titel, ISO 639-1). */
+    private val STREAM_LANGS = listOf("ko" to "Koreaans", "tr" to "Turks", "ja" to "Japans", "zh" to "Chinees", "hi" to "Hindi",
+        "te" to "Telugu", "ta" to "Tamil", "th" to "Thais", "id" to "Indonesisch", "tl" to "Filipijns", "es" to "Spaans", "pt" to "Portugees",
+        "ar" to "Arabisch", "pl" to "Pools", "fr" to "Frans", "de" to "Duits", "it" to "Italiaans")
+    private fun hiddenLangs(): Set<String> = prefs().getString("stream_hide_langs", "")!!.split(',').filter { it.isNotBlank() }.toSet()
     private val GENRES_TV = listOf("Actie & avontuur" to 10759, "Komedie" to 35, "Drama" to 18, "Misdaad" to 80, "Sci-fi & fantasy" to 10765,
         "Mysterie" to 9648, "Documentaire" to 99, "Animatie" to 16, "Reality" to 10764, "Familie" to 10751, "Oorlog & politiek" to 10768)
     private val GENRES_MOVIE = listOf("Actie" to 28, "Komedie" to 35, "Drama" to 18, "Thriller" to 53, "Misdaad" to 80, "Sci-fi" to 878,
@@ -8079,7 +8084,9 @@ class MainActivity : Activity() {
                         loading = false
                         val (items, pages) = r.getOrNull() ?: run { status.text = "Mislukt: ${r.exceptionOrNull()?.message} · tik om opnieuw te proberen"; status.setOnClickListener { next() }; return@runOnUiThread }
                         page = p; total = minOf(pages, 500)
-                        items.filter { seen.add(it.id) }.forEach {
+                        val hide = hiddenLangs()
+                        val shown = items.filter { seen.add(it.id) && it.lang !in hide }
+                        shown.forEach {
                             if (row == null || inRow == 3) {
                                 row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(12)) }
                                 grid.addView(row); inRow = 0
@@ -8091,7 +8098,9 @@ class MainActivity : Activity() {
                             page >= total -> "Dat was alles · ${seen.size} titels"
                             else -> ""
                         }
-                        if (page == 1 && total > 1) next()   // tweede pagina meteen, zodat het scherm vol is
+                        if (seen.isNotEmpty() && grid.childCount == 0 && page >= total) status.text = "Niets over na het verbergen van talen"
+                        // Tweede pagina meteen (scherm vol); ook doorladen als er door het taalfilter weinig overbleef
+                        if (page < total && (page == 1 || shown.size < 8)) next()
                     }
                 }
             }
@@ -8128,7 +8137,8 @@ class MainActivity : Activity() {
                         row.removeAllViews()
                         val items = r.getOrNull()
                         if (items == null) { row.addView(wait.apply { text = "Mislukt: ${r.exceptionOrNull()?.message}" }); return@runOnUiThread }
-                        items.distinctBy { it.id }.forEach { row.addView(poster(it, svc)) }
+                        val hide = hiddenLangs()
+                        items.distinctBy { it.id }.filter { it.lang !in hide }.forEach { row.addView(poster(it, svc)) }
                     }
                 }
             }
@@ -8192,6 +8202,23 @@ class MainActivity : Activity() {
                 setOnClickListener { genre = id; buildGenres(); input.setText(""); loadRows() }
             })
         }
+        val langBtn = chip("", "langs").apply { textSize = 12f }
+        fun paintLangBtn() {
+            val n = hiddenLangs().size
+            langBtn.text = if (n == 0) "🌐  Talen verbergen" else "🌐  $n talen verborgen"
+            pill(langBtn, n > 0, 0xFFFFB74D.toInt())
+        }
+        langBtn.setOnClickListener {
+            val cur = hiddenLangs()
+            val checked = BooleanArray(STREAM_LANGS.size) { STREAM_LANGS[it].first in cur }
+            SheetAlert(this).setTitle("Talen verbergen")
+                .setMultiChoiceItems(STREAM_LANGS.map { it.second }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
+                .setPositiveButton("Opslaan") { _, _ ->
+                    prefs().edit().putString("stream_hide_langs", STREAM_LANGS.filterIndexed { i, _ -> checked[i] }.joinToString(",") { it.first }).apply()
+                    paintLangBtn(); input.setText(""); loadRows()
+                }
+                .setNegativeButton("Annuleren", null).show()
+        }
         for ((c, v) in listOf(chipSeries to "tv", chipFilms to "movie")) {
             c.setOnClickListener {
                 type = v; prefs().edit().putString("stream_type", v).apply(); paintChips()
@@ -8216,6 +8243,7 @@ class MainActivity : Activity() {
             loadRows()
         }
         tabChips.forEach { (svc, c) -> c.setOnClickListener { selectTab(svc) }; tabRow.addView(c) }
+        chips.addView(langBtn); paintLangBtn()
         paintChips(); paintSort(); paintTabs(); buildGenres()
         val typed = Runnable { val q = input.text.toString().trim(); if (q.isEmpty()) loadRows() else search(q) }
         input.addTextChangedListener(object : android.text.TextWatcher {

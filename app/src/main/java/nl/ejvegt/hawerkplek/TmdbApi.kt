@@ -12,6 +12,7 @@ class TmdbApi(private val key: () -> String) {
     class Title(
         val id: Int, val type: String, val name: String, val year: String,
         val overview: String, val poster: String?, val rating: Double,
+        val lang: String = "",
     )
 
     class Provider(val name: String, val logo: String?, val kind: String)
@@ -54,6 +55,7 @@ class TmdbApi(private val key: () -> String) {
                 r.optString("overview"),
                 r.optString("poster_path").takeIf { it.startsWith("/") }?.let { "${IMG}w185$it" },
                 r.optDouble("vote_average", 0.0),
+                r.optString("original_language"),
             )
         }
     }
@@ -67,7 +69,7 @@ class TmdbApi(private val key: () -> String) {
     fun discover(type: String, providers: String, page: Int = 1): List<Title> = titles(get(
         "/discover/$type?language=nl-NL&watch_region=NL&with_watch_providers=" + URLEncoder.encode(providers, "UTF-8") +
             "&with_watch_monetization_types=flatrate%7Cads&sort_by=popularity.desc&vote_count.gte=20&page=$page"
-    )).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating) }
+    )).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating, it.lang) }
 
     /** De hele catalogus van een dienst in NL, per pagina (20 titels): sorteren en op genre filteren. Geeft ook het aantal pagina's. */
     fun browse(type: String, providers: String, sort: String, genre: Int, page: Int): Pair<List<Title>, Int> {
@@ -81,7 +83,7 @@ class TmdbApi(private val key: () -> String) {
         val o = get("/discover/$type?language=nl-NL&watch_region=NL&with_watch_providers=" + URLEncoder.encode(providers, "UTF-8") +
             "&with_watch_monetization_types=flatrate%7Cads&include_adult=false&sort_by=$order" +
             (if (genre > 0) "&with_genres=$genre" else "") + "&page=$page")
-        return titles(o).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating) } to o.optInt("total_pages", 1)
+        return titles(o).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating, it.lang) } to o.optInt("total_pages", 1)
     }
 
     class Person(val name: String, val role: String, val photo: String?)
