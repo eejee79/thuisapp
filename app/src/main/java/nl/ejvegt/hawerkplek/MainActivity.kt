@@ -9899,6 +9899,36 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Na het toevoegen van een serie: wachten tot Sonarr de afleveringen heeft opgehaald, dan het seizoen
+     * kiezen (bij "laatste/eerste seizoen" meteen dat seizoen) en de releases van dat seizoen tonen.
+     */
+    private fun pickSeasonForReleases(seriesId: Int, title: String, monitor: String) {
+        mediaStatus.text = "$title: afleveringen ophalen in Sonarr…"
+        thread {
+            var eps: List<JSONObject> = emptyList()
+            for (attempt in 0 until 15) {   // Sonarr haalt na het toevoegen eerst de gegevens op (paar seconden)
+                eps = runCatching { sonarr.arr("/episode?seriesId=$seriesId").let { a -> (0 until a.length()).map { a.getJSONObject(it) } } }.getOrNull().orEmpty()
+                if (eps.isNotEmpty()) break
+                Thread.sleep(2_000)
+            }
+            val seasons = eps.map { it.optInt("seasonNumber") }.filter { it > 0 }.distinct().sorted()
+            runOnUiThread {
+                if (seasons.isEmpty()) { mediaStatus.text = "$title: nog geen afleveringen in Sonarr; kies straks zelf via de bibliotheek"; return@runOnUiThread }
+                mediaStatus.text = "$title toegevoegd aan Sonarr"
+                fun open(n: Int) = showReleasePicker("s", "$title · seizoen $n", "/release?seriesId=$seriesId&seasonNumber=$n")
+                when (monitor) {
+                    "lastSeason" -> open(seasons.last())
+                    "firstSeason", "pilot" -> open(seasons.first())
+                    else -> if (seasons.size == 1) open(seasons.first()) else SheetAlert(this)
+                        .setTitle("Releases kiezen voor welk seizoen?")
+                        .setItems(seasons.map { "Seizoen $it" }.toTypedArray()) { _, i -> open(seasons[i]) }
+                        .setNegativeButton("Later", null).show()
+                }
+            }
+        }
+    }
+
     /** Welke afleveringen Sonarr moet volgen (waarde voor addOptions.monitor / seasonpass). */
     private val SONARR_MONITOR = listOf(
         "all" to "Alle afleveringen",
@@ -9930,10 +9960,12 @@ class MainActivity : Activity() {
                 SheetAlert(this)
                     .setTitle("Kwaliteit voor ${o.optString("title")}")
                     .setSingleChoiceItems(profiles.map { it.optString("name") }.toTypedArray(), pick) { _, w -> pick = w }
-                    .setPositiveButton(if (kind == "s") "Verder" else "Toevoegen en zoeken") { _, _ ->
+                    .setPositiveButton("Verder") { _, _ ->
                         val prof = profiles[pick].optInt("id")
                         prefs().edit().putInt(lastKey, prof).apply()
-                        fun go(monitor: String, search: Boolean) {
+                        // mode: "auto" = meteen automatisch zoeken, "manual" = daarna zelf een release kiezen, "none" = niet zoeken
+                        fun go(monitor: String, mode: String) {
+                        val search = mode == "auto"
                         mediaStatus.text = "${o.optString("title")} toevoegen aan $name…"
                         thread {
                             val add = runCatching {
@@ -9943,22 +9975,35 @@ class MainActivity : Activity() {
                                     runCatching { sonarr.arr("/languageprofile").optJSONObject(0)?.optInt("id") }.getOrNull()?.let { o.put("languageProfileId", it) }
                                     sonarr.post("/series", o)
                                 } else {
-                                    o.put("addOptions", JSONObject().put("searchForMovie", true))
+                                    o.put("addOptions", JSONObject().put("searchForMovie", search))
                                     radarr.post("/movie", o)
                                 }
                             }
                             runOnUiThread {
                                 mediaStatus.text = if (add.isSuccess) "${o.optString("title")} toegevoegd aan $name" + (if (search) ", zoeken gestart" else "")
                                     else "Toevoegen mislukt: ${add.exceptionOrNull()?.message}"
-                                if (add.isSuccess) { done(); Toast.makeText(this, "Toegevoegd aan $name", Toast.LENGTH_SHORT).show() }
+                                if (add.isSuccess) {
+                                    done(); Toast.makeText(this, "Toegevoegd aan $name", Toast.LENGTH_SHORT).show()
+                                    if (mode == "manual") runCatching { JSONObject(add.getOrThrow()).optInt("id") }.getOrNull()?.takeIf { it > 0 }?.let { newId ->
+                                        if (kind == "s") pickSeasonForReleases(newId, o.optString("title"), monitor)
+                                        else showReleasePicker("m", o.optString("title") + (o.optInt("year").takeIf { it > 0 }?.let { " ($it)" } ?: ""), "/release?movieId=$newId")
+                                    }
+                                }
                             }
                         }
                         }
-                        if (kind != "s") { go("all", true); return@setPositiveButton }
+                        if (kind != "s") {
+                            // Film: automatisch zoeken of zelf een release kiezen
+                            val opts = listOf("auto" to "Automatisch zoeken (Radarr kiest)", "manual" to "Zelf een release kiezen", "none" to "Nog niet zoeken")
+                            SheetAlert(this).setTitle("Hoe downloaden?")
+                                .setItems(opts.map { it.second }.toTypedArray()) { _, i -> go("all", opts[i].first) }
+                                .setNegativeButton("Annuleren", null).show()
+                            return@setPositiveButton
+                        }
                         // Series: welke afleveringen volgen, en meteen zoeken?
                         val monKey = "arr_monitor"
                         var mPick = SONARR_MONITOR.indexOfFirst { it.first == prefs().getString(monKey, "all") }.coerceAtLeast(0)
-                        var search = true
+                        var mode = prefs().getString("arr_add_mode", "auto") ?: "auto"
                         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), 0) }
                         val group = android.widget.RadioGroup(this)
                         SONARR_MONITOR.forEachIndexed { i, (_, label) ->
@@ -9966,17 +10011,20 @@ class MainActivity : Activity() {
                         }
                         group.setOnCheckedChangeListener { _, cid -> mPick = cid - 1000 }
                         box.addView(group)
-                        box.addView(android.widget.CheckBox(this).apply {
-                            text = "Meteen zoeken naar wat er al is"; isChecked = true
-                            setOnCheckedChangeListener { _, c -> search = c }
-                        })
+                        // Daarna: automatisch zoeken, zelf een release kiezen (bijv. een seasonpack), of nog niet
+                        box.addView(TextView(this).apply { text = "Daarna"; setTypeface(typeface, Typeface.BOLD); setPadding(dp(4), dp(14), 0, dp(2)) })
+                        val modes = listOf("auto" to "Automatisch zoeken (Sonarr kiest)", "manual" to "Zelf een release kiezen", "none" to "Nog niet zoeken")
+                        val mg = android.widget.RadioGroup(this)
+                        modes.forEachIndexed { i, (k, label) -> mg.addView(android.widget.RadioButton(this).apply { text = label; id = 2000 + i; isChecked = k == mode }) }
+                        mg.setOnCheckedChangeListener { _, cid -> mode = modes[cid - 2000].first }
+                        box.addView(mg)
                         SheetAlert(this)
                             .setTitle("Welke afleveringen?")
                             .setView(ScrollView(this).apply { addView(box) })
                             .setPositiveButton("Toevoegen") { _, _ ->
                                 val mon = SONARR_MONITOR[mPick].first
-                                prefs().edit().putString(monKey, mon).apply()
-                                go(mon, search && mon != "none" && mon != "future")
+                                prefs().edit().putString(monKey, mon).putString("arr_add_mode", mode).apply()
+                                go(mon, if (mode == "auto" && (mon == "none" || mon == "future")) "none" else mode)
                             }
                             .setNegativeButton("Annuleren", null)
                             .show()
