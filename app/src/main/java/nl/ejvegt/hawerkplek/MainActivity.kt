@@ -7981,8 +7981,13 @@ class MainActivity : Activity() {
     private val STREAM_SVCS = listOf(
         StreamSvc("netflix", "Netflix", "8|1796", 0xFFE50914.toInt(), "com.netflix.ninja"),
         StreamSvc("prime", "Prime Video", "119", 0xFF1A98FF.toInt(), "com.amazon.amazonvideo.livingroom"),
+        StreamSvc("hbo", "HBO Max", "1899|384", 0xFF2E5BFF.toInt(), "com.wbd.stream"),
         StreamSvc("videoland", "Videoland", "72", 0xFFE4007C.toInt(), "nl.rtl.videoland.v2"),
     )
+    private val GENRES_TV = listOf("Actie & avontuur" to 10759, "Komedie" to 35, "Drama" to 18, "Misdaad" to 80, "Sci-fi & fantasy" to 10765,
+        "Mysterie" to 9648, "Documentaire" to 99, "Animatie" to 16, "Reality" to 10764, "Familie" to 10751, "Oorlog & politiek" to 10768)
+    private val GENRES_MOVIE = listOf("Actie" to 28, "Komedie" to 35, "Drama" to 18, "Thriller" to 53, "Misdaad" to 80, "Sci-fi" to 878,
+        "Horror" to 27, "Romantiek" to 10749, "Avontuur" to 12, "Fantasy" to 14, "Animatie" to 16, "Documentaire" to 99, "Familie" to 10751, "Oorlog" to 10752)
     private fun svcForProvider(id: Int) = STREAM_SVCS.firstOrNull { s -> s.providers.split('|').any { it.toInt() == id } }
 
     /** Films & series: per dienst wat populair is, plus zoeken. Tik = details en openen op de tv. */
@@ -8012,14 +8017,25 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         content.addView(input)
+        // Tabjes: Overzicht + per dienst de hele catalogus
+        var tab: StreamSvc? = STREAM_SVCS.firstOrNull { it.key == prefs().getString("stream_tab", "") }
+        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
+        content.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(tabRow) })
         val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, dp(4)) }
-        content.addView(chips)
+        content.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) })
+        val genreRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(4)) }
+        val genreScroll = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(genreRow) }
+        content.addView(genreScroll)
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var more: (() -> Unit)? = null
         content.addView(ScrollView(this).apply {
             addView(body)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.68).toInt())
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.62).toInt())
+            setOnScrollChangeListener { v, _, y, _, _ -> if (body.height - (y + v.height) < dp(700)) more?.invoke() }
         })
         var seq = 0
+        var sort = prefs().getString("stream_sort", "pop") ?: "pop"
+        var genre = 0
         fun poster(t: TmdbApi.Title, svc: StreamSvc?): View = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(10) }
@@ -8041,12 +8057,57 @@ class MainActivity : Activity() {
                 setPadding(dp(2), dp(4), dp(2), 0)
             })
         }
-        fun loadRows() {
+        var selectTab: (StreamSvc?) -> Unit = {}
+        fun loadCatalog(svc: StreamSvc) {
             val my = ++seq
             body.removeAllViews()
+            val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
+            body.addView(grid)
+            val status = TextView(this).apply { textSize = 13f; setTextColor(0xFF888888.toInt()); gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(16)) }
+            body.addView(status)
+            var page = 0; var total = 1; var loading = false
+            val seen = HashSet<Int>()
+            var row: LinearLayout? = null; var inRow = 0
+            fun next() {
+                if (loading || page >= total || my != seq) return
+                loading = true; status.text = "Laden…"
+                val p = page + 1
+                thread {
+                    val r = runCatching { tmdb.browse(type, svc.providers, sort, genre, p) }
+                    runOnUiThread {
+                        if (my != seq) return@runOnUiThread
+                        loading = false
+                        val (items, pages) = r.getOrNull() ?: run { status.text = "Mislukt: ${r.exceptionOrNull()?.message} · tik om opnieuw te proberen"; status.setOnClickListener { next() }; return@runOnUiThread }
+                        page = p; total = minOf(pages, 500)
+                        items.filter { seen.add(it.id) }.forEach {
+                            if (row == null || inRow == 3) {
+                                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(12)) }
+                                grid.addView(row); inRow = 0
+                            }
+                            row!!.addView(poster(it, svc)); inRow++
+                        }
+                        status.text = when {
+                            seen.isEmpty() -> "Niets gevonden bij ${svc.name}"
+                            page >= total -> "Dat was alles · ${seen.size} titels"
+                            else -> ""
+                        }
+                        if (page == 1 && total > 1) next()   // tweede pagina meteen, zodat het scherm vol is
+                    }
+                }
+            }
+            more = { next() }
+            next()
+        }
+        fun loadRows() {
+            val my = ++seq
+            more = null
+            body.removeAllViews()
+            tab?.let { loadCatalog(it); return }
             for (svc in STREAM_SVCS) {
                 body.addView(TextView(this).apply {
-                    text = svc.name.uppercase(NL) + "  ·  POPULAIR"
+                    isClickable = true
+                    setOnClickListener { selectTab(svc) }
+                    text = svc.name.uppercase(NL) + "  ·  POPULAIR  ›"
                     textSize = 12f
                     letterSpacing = 0.06f
                     setTypeface(typeface, Typeface.BOLD)
@@ -8074,6 +8135,7 @@ class MainActivity : Activity() {
         }
         fun search(q: String) {
             val my = ++seq
+            more = null
             body.removeAllViews()
             val status = TextView(this).apply { text = "Zoeken…"; textSize = 13f; setTextColor(0xFFAAAAAA.toInt()); setPadding(dp(2), dp(10), 0, dp(8)) }
             body.addView(status)
@@ -8114,15 +8176,47 @@ class MainActivity : Activity() {
                 c.background = GradientDrawable().apply { setColor(if (on) 0xFF4FC3F7.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(16).toFloat() }
             }
         }
+        val sortChips = listOf("pop" to chip("Populair", "pop"), "new" to chip("Nieuwste", "new"), "top" to chip("Best beoordeeld", "top"))
+        fun pill(c: TextView, on: Boolean, color: Int = 0xFF4FC3F7.toInt()) {
+            c.setTextColor(if (on) 0xFF0B1A22.toInt() else Color.WHITE)
+            c.background = GradientDrawable().apply { setColor(if (on) color else 0xFF2A2A2A.toInt()); cornerRadius = dp(16).toFloat() }
+        }
+        fun paintSort() { sortChips.forEach { (v, c) -> pill(c, v == sort, 0xFFB0BEC5.toInt()); c.visibility = if (tab != null) View.VISIBLE else View.GONE } }
+        fun buildGenres() {
+            genreRow.removeAllViews()
+            genreScroll.visibility = if (tab != null) View.VISIBLE else View.GONE
+            val list = listOf("Alle genres" to 0) + if (type == "tv") GENRES_TV else GENRES_MOVIE
+            for ((label, id) in list) genreRow.addView(chip(label, id.toString()).apply {
+                textSize = 12f
+                pill(this, id == genre, 0xFFB0BEC5.toInt())
+                setOnClickListener { genre = id; buildGenres(); input.setText(""); loadRows() }
+            })
+        }
         for ((c, v) in listOf(chipSeries to "tv", chipFilms to "movie")) {
             c.setOnClickListener {
                 type = v; prefs().edit().putString("stream_type", v).apply(); paintChips()
+                genre = 0; buildGenres()
                 input.setText("")
                 loadRows()
             }
             chips.addView(c)
         }
-        paintChips()
+        chips.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        for ((v, c) in sortChips) {
+            c.setOnClickListener { sort = v; prefs().edit().putString("stream_sort", v).apply(); paintSort(); input.setText(""); loadRows() }
+            chips.addView(c)
+        }
+        val tabChips = (listOf<StreamSvc?>(null) + STREAM_SVCS).map { svc -> svc to chip(svc?.name ?: "Overzicht", svc?.key ?: "") }
+        fun paintTabs() { tabChips.forEach { (svc, c) -> pill(c, svc == tab, svc?.color ?: 0xFF4FC3F7.toInt()); if (svc != null && svc == tab) c.setTextColor(Color.WHITE) } }
+        selectTab = { svc ->
+            tab = svc; genre = 0
+            prefs().edit().putString("stream_tab", svc?.key ?: "").apply()
+            paintTabs(); paintSort(); buildGenres()
+            input.setText("")
+            loadRows()
+        }
+        tabChips.forEach { (svc, c) -> c.setOnClickListener { selectTab(svc) }; tabRow.addView(c) }
+        paintChips(); paintSort(); paintTabs(); buildGenres()
         val typed = Runnable { val q = input.text.toString().trim(); if (q.isEmpty()) loadRows() else search(q) }
         input.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -8316,7 +8410,7 @@ class MainActivity : Activity() {
                 if (openSvc == null) openSvc = svcs.firstOrNull()
                 svcs.filter { it != from }.forEach { svcButton(it) }
                 note.text = when {
-                    svcs.isEmpty() && from == null -> "Niet bij Netflix, Prime Video of Videoland. Zoeken op de tv kan wel:"
+                    svcs.isEmpty() && from == null -> "Niet bij ${STREAM_SVCS.joinToString(", ") { it.name }}. Zoeken op de tv kan wel:"
                     else -> "De app opent de titel direct als het ID bekend is, anders zoekt hij hem op in de app."
                 }
                 if (svcs.isEmpty() && from == null) content.addView(sheetRow("🔍   Zoeken op de tv (Google TV)", 0xFF18BCF2.toInt(), dark = true) {

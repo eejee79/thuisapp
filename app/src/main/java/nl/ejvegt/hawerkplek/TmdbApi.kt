@@ -69,6 +69,21 @@ class TmdbApi(private val key: () -> String) {
             "&with_watch_monetization_types=flatrate%7Cads&sort_by=popularity.desc&vote_count.gte=20&page=$page"
     )).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating) }
 
+    /** De hele catalogus van een dienst in NL, per pagina (20 titels): sorteren en op genre filteren. Geeft ook het aantal pagina's. */
+    fun browse(type: String, providers: String, sort: String, genre: Int, page: Int): Pair<List<Title>, Int> {
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+        val dateField = if (type == "movie") "primary_release_date" else "first_air_date"
+        val order = when (sort) {
+            "new" -> "$dateField.desc&$dateField.lte=$today&vote_count.gte=3"
+            "top" -> "vote_average.desc&vote_count.gte=300"
+            else -> "popularity.desc"
+        }
+        val o = get("/discover/$type?language=nl-NL&watch_region=NL&with_watch_providers=" + URLEncoder.encode(providers, "UTF-8") +
+            "&with_watch_monetization_types=flatrate%7Cads&include_adult=false&sort_by=$order" +
+            (if (genre > 0) "&with_genres=$genre" else "") + "&page=$page")
+        return titles(o).map { Title(it.id, type, it.name, it.year, it.overview, it.poster, it.rating) } to o.optInt("total_pages", 1)
+    }
+
     class Person(val name: String, val role: String, val photo: String?)
 
     /** TMDB-nummer van een serie via het TVDB-nummer. */
