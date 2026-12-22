@@ -736,6 +736,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogger()
         setContentView(R.layout.activity_main)
         buildNetTab()
         buildCamTab()
@@ -913,6 +914,37 @@ class MainActivity : Activity() {
             val n = savedInstanceState.getString("cam_full_name") ?: "Camera"
             handler.postDelayed({ if (!isFinishing) openCamFull(e, n) }, 200)
         }
+    }
+
+    /** Onverwacht gestopt? Dan de foutmelding bewaren en bij de volgende start tonen (om te kopiëren). */
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        if (prev?.javaClass?.name?.contains("ThuisbasisCrash") == true) return
+        Thread.setDefaultUncaughtExceptionHandler(object : Thread.UncaughtExceptionHandler {
+            override fun uncaughtException(t: Thread, e: Throwable) {
+                runCatching {
+                    val sw = java.io.StringWriter(); e.printStackTrace(java.io.PrintWriter(sw))
+                    val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString("last_crash", "Thuisbasis $ver · ${java.util.Date()} · thread ${t.name}\n${sw.toString().take(6000)}").commit()
+                }
+                prev?.uncaughtException(t, e)
+            }
+            override fun toString() = "ThuisbasisCrash"
+        })
+        val last = getSharedPreferences(PREFS, MODE_PRIVATE).getString("last_crash", null) ?: return
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("last_crash").apply()
+        handler.postDelayed({
+            if (isFinishing) return@postDelayed
+            SheetAlert(this).setTitle("Thuisbasis stopte onverwacht")
+                .setMessage("Kopieer de foutmelding en stuur hem door, dan kan het opgelost worden.\n\n" + last.take(1500))
+                .setPositiveButton("Kopiëren") { _, _ ->
+                    (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Thuisbasis fout", last))
+                    Toast.makeText(this, "Gekopieerd", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Sluiten", null).show()
+        }, 1_200)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -9392,7 +9424,7 @@ class MainActivity : Activity() {
         var last: DownloaderApi.Status? = null
         var open = true
         fun act(what: String, f: () -> Unit) = thread {
-            val r = runCatching { f() }
+            val r = try { Result.success(f()) } catch (e: Throwable) { Result.failure(e) }
             runOnUiThread { if (r.isFailure) Toast.makeText(this, "$what mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show() }
         }
         var refresh: () -> Unit = {}
@@ -9464,7 +9496,7 @@ class MainActivity : Activity() {
                     }
                     out.sortedBy { it.first }.take(6)
                 }.getOrNull() ?: emptyList()
-                runOnUiThread {
+                runOnUiThread { try {
                     if (!open) return@runOnUiThread
                     val s = st.getOrNull()
                     if (s == null) {
@@ -9543,7 +9575,7 @@ class MainActivity : Activity() {
                             })
                         }
                     }
-                }
+                } catch (e: Exception) { stateLine.text = "Fout bij tonen: ${e.message}" } }
             }
         }
         val tick = object : Runnable { override fun run() { if (!open) return; refresh(); handler.postDelayed(this, 3_000) } }
