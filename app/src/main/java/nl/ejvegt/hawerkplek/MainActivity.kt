@@ -7993,6 +7993,8 @@ class MainActivity : Activity() {
         "Mysterie" to 9648, "Documentaire" to 99, "Animatie" to 16, "Reality" to 10764, "Familie" to 10751, "Oorlog & politiek" to 10768)
     private val GENRES_MOVIE = listOf("Actie" to 28, "Komedie" to 35, "Drama" to 18, "Thriller" to 53, "Misdaad" to 80, "Sci-fi" to 878,
         "Horror" to 27, "Romantiek" to 10749, "Avontuur" to 12, "Fantasy" to 14, "Animatie" to 16, "Documentaire" to 99, "Familie" to 10751, "Oorlog" to 10752)
+    /** Diensten zonder abonnement: wel bladeren, geen "Kijk op"-knop. */
+    private val NO_SUB_SVCS = setOf("netflix", "hbo")
     private fun svcForProvider(id: Int) = STREAM_SVCS.firstOrNull { s -> s.providers.split('|').any { it.toInt() == id } }
 
     /** Films & series: per dienst wat populair is, plus zoeken. Tik = details en openen op de tv. */
@@ -8313,7 +8315,7 @@ class MainActivity : Activity() {
         content.addView(buttons)
         val note = TextView(this).apply { textSize = 12f; setTextColor(0xFF888888.toInt()); setPadding(dp(2), dp(6), 0, 0); text = "Kijken waar het te zien is…" }
         content.addView(note)
-        fun svcButton(svc: StreamSvc) = buttons.addView(TextView(this).apply {
+        fun svcButton(svc: StreamSvc) { if (svc.key in NO_SUB_SVCS) return; buttons.addView(TextView(this).apply {
             text = "▶  Kijk op ${svc.name}"
             textSize = 16f
             setTextColor(Color.WHITE)
@@ -8326,7 +8328,7 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { dialog.dismiss(); openStreamOnTv(t, svc) }
             setOnLongClickListener { svc.pkg?.let { showAppLinks(it) }; true }
-        })
+        }) }
         // Komt de titel uit een dienst-rij, dan staat die knop er meteen
         from?.let { svcButton(it) }
         if (arrConfigured()) arrStatusFor(t, content, dialog)
@@ -8473,11 +8475,15 @@ class MainActivity : Activity() {
                 val svcs = ids.mapNotNull { svcForProvider(it) }.distinct()
                 if (openSvc == null) openSvc = svcs.firstOrNull()
                 svcs.filter { it != from }.forEach { svcButton(it) }
+                val all = (svcs + listOfNotNull(from)).distinct()
+                val watchable = all.filter { it.key !in NO_SUB_SVCS }
+                val noSub = all.filter { it.key in NO_SUB_SVCS }
                 note.text = when {
-                    svcs.isEmpty() && from == null -> "Niet bij ${STREAM_SVCS.joinToString(", ") { it.name }}. Zoeken op de tv kan wel:"
+                    watchable.isEmpty() && noSub.isNotEmpty() -> "Alleen te zien op ${noSub.joinToString(" en ") { it.name }} (geen abonnement)."
+                    watchable.isEmpty() -> "Niet bij ${STREAM_SVCS.filter { it.key !in NO_SUB_SVCS }.joinToString(", ") { it.name }}. Zoeken op de tv kan wel:"
                     else -> "De app opent de titel direct als het ID bekend is, anders zoekt hij hem op in de app."
                 }
-                if (svcs.isEmpty() && from == null) content.addView(sheetRow("🔍   Zoeken op de tv (Google TV)", 0xFF18BCF2.toInt(), dark = true) {
+                if (watchable.isEmpty() && noSub.isEmpty()) content.addView(sheetRow("🔍   Zoeken op de tv (Google TV)", 0xFF18BCF2.toInt(), dark = true) {
                     dialog.dismiss(); searchOnTv(t.name, null)
                 })
             }
