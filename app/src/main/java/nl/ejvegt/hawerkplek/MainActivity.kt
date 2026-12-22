@@ -8330,6 +8330,42 @@ class MainActivity : Activity() {
         // Komt de titel uit een dienst-rij, dan staat die knop er meteen
         from?.let { svcButton(it) }
         if (arrConfigured()) arrStatusFor(t, content, dialog)
+        // Hoofdrolspelers
+        val castHeader = TextView(this).apply {
+            text = "HOOFDROLSPELERS"; textSize = 12f; letterSpacing = 0.06f; setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFF9A9A9A.toInt()); setPadding(dp(2), dp(14), 0, dp(8)); visibility = View.GONE
+        }
+        content.addView(castHeader)
+        val castRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        content.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(castRow) })
+        thread {
+            val people = runCatching { tmdb.cast(t.type, t.id) }.getOrNull().orEmpty()
+            runOnUiThread {
+                if (people.isEmpty()) return@runOnUiThread
+                castHeader.visibility = View.VISIBLE
+                people.forEach { p ->
+                    castRow.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(dp(78), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) }
+                        addView(ImageView(this@MainActivity).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP; clipToOutline = true
+                            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(32).toFloat() }
+                            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+                            p.photo?.let { loadImage(this, it) }
+                        })
+                        addView(TextView(this@MainActivity).apply {
+                            text = p.name; textSize = 11f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0)
+                        })
+                        if (p.role.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                            text = p.role; textSize = 10f; setTextColor(0xFF9A9A9A.toInt()); gravity = Gravity.CENTER; maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        })
+                    })
+                }
+            }
+        }
         var openSvc: StreamSvc? = from
         // Serie: seizoenen en afleveringen
         if (t.type == "tv") {
