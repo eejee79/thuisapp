@@ -7983,6 +7983,10 @@ class MainActivity : Activity() {
         StreamSvc("prime", "Prime Video", "119", 0xFF1A98FF.toInt(), "com.amazon.amazonvideo.livingroom"),
         StreamSvc("hbo", "HBO Max", "1899|384", 0xFF2E5BFF.toInt(), "com.wbd.stream"),
         StreamSvc("videoland", "Videoland", "72", 0xFFE4007C.toInt(), "nl.rtl.videoland.v2"),
+        StreamSvc("disney", "Disney+", "337", 0xFF113CCF.toInt(), "com.disney.disneyplus"),
+        StreamSvc("skyshowtime", "SkyShowtime", "1773", 0xFF6A2BD9.toInt(), null),
+        StreamSvc("appletv", "Apple TV+", "350", 0xFF555555.toInt(), null),
+        StreamSvc("viaplay", "Viaplay", "76", 0xFFE0115F.toInt(), "com.viaplay.android"),
     )
     /** Talen die je in Films & series kunt verbergen (oorspronkelijke taal van de titel, ISO 639-1). */
     private val STREAM_LANGS = listOf("ko" to "Koreaans", "tr" to "Turks", "ja" to "Japans", "zh" to "Chinees", "hi" to "Hindi",
@@ -7994,7 +7998,7 @@ class MainActivity : Activity() {
     private val GENRES_MOVIE = listOf("Actie" to 28, "Komedie" to 35, "Drama" to 18, "Thriller" to 53, "Misdaad" to 80, "Sci-fi" to 878,
         "Horror" to 27, "Romantiek" to 10749, "Avontuur" to 12, "Fantasy" to 14, "Animatie" to 16, "Documentaire" to 99, "Familie" to 10751, "Oorlog" to 10752)
     /** Diensten zonder abonnement: wel bladeren, geen "Kijk op"-knop. */
-    private val NO_SUB_SVCS = setOf("netflix", "hbo")
+    private val NO_SUB_SVCS = setOf("netflix", "hbo", "disney", "skyshowtime", "appletv")
     private fun svcForProvider(id: Int) = STREAM_SVCS.firstOrNull { s -> s.providers.split('|').any { it.toInt() == id } }
 
     /** Films & series: per dienst wat populair is, plus zoeken. Tik = details en openen op de tv. */
