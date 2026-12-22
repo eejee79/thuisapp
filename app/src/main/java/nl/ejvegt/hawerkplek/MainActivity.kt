@@ -9539,10 +9539,10 @@ class MainActivity : Activity() {
                             setOnClickListener {
                                 SheetAlert(this@MainActivity).setTitle(item.name)
                                     .setItems(arrayOf(if (item.paused) "▶  Hervatten" else "❚❚  Pauzeren", "🗑  Verwijderen")) { _, i ->
-                                        if (i == 0) { act("Wijzigen") { if (item.paused) downloader.resumeItem(item.id) else downloader.pauseItem(item.id) }; handler.postDelayed({ refresh() }, 600) }
+                                        if (i == 0) { act("Wijzigen") { if (item.paused) downloader.resumeItem(item.id) else downloader.pauseItem(item.id) }; this@MainActivity.handler.postDelayed({ refresh() }, 600) }
                                         else SheetAlert(this@MainActivity).setTitle("Verwijderen?")
                                             .setMessage("${item.name}\n\nDe download en de al binnengehaalde delen worden verwijderd.")
-                                            .setPositiveButton("Verwijderen") { _, _ -> act("Verwijderen") { downloader.deleteItem(item.id) }; handler.postDelayed({ refresh() }, 800) }
+                                            .setPositiveButton("Verwijderen") { _, _ -> act("Verwijderen") { downloader.deleteItem(item.id) }; this@MainActivity.handler.postDelayed({ refresh() }, 800) }
                                             .setNegativeButton("Annuleren", null).show()
                                     }.show()
                             }
