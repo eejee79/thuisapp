@@ -7484,6 +7484,7 @@ class MainActivity : Activity() {
             "music" to { second -> musicTile(second) },
             "films" to { second -> searchTile(second) },
             "library" to { second -> libraryTile(second) },
+            "downloads" to { second -> downloadsTile(second) },
         ) + MEDIA_APPS.filter { it.pkg != KODI_PKG }.map { app -> app.pkg to { second: Boolean -> appTile(app, second) } }
 
     private fun tileOrder(): List<String> {
@@ -9096,6 +9097,10 @@ class MainActivity : Activity() {
                     }
                     list.removeAllViews()
                     val now = System.currentTimeMillis()
+                    // Zelf een release kiezen voor het hele seizoen (seasonpack); per aflevering: lang indrukken
+                    list.addView(sheetRow("🎯   Releases kiezen voor ${if (n == 0) "specials" else "seizoen $n"} (seasonpack)", 0xFF0E2A2E.toInt()) {
+                        showReleasePicker("s", "${s.optString("title")} · ${if (n == 0) "specials" else "seizoen $n"}", "/release?seriesId=$id&seasonNumber=$n")
+                    })
                     all.filter { it.optInt("seasonNumber") == n }.sortedBy { it.optInt("episodeNumber") }.forEach { e ->
                         val f = fileById[e.optInt("episodeFileId")]
                         val air = runCatching { iso.parse(e.optString("airDateUtc").take(19))?.time }.getOrNull()
@@ -9120,6 +9125,10 @@ class MainActivity : Activity() {
                             })
                         }
                         val q = dl[e.optInt("id")]
+                        row.setOnLongClickListener {
+                            showReleasePicker("s", "${s.optString("title")} ${"S%02dE%02d".format(n, e.optInt("episodeNumber"))}", "/release?episodeId=${e.optInt("id")}")
+                            true
+                        }
                         when {
                             f != null -> {
                                 val quality = f.optJSONObject("quality")?.optJSONObject("quality")?.optString("name").orEmpty()
@@ -9237,7 +9246,11 @@ class MainActivity : Activity() {
             content.addView(sheetRow("▶   Afspelen op Kodi", 0xFF18BCF2.toInt(), dark = true) {
                 playArrFile(path, m.optString("title")) { dialog.dismiss() }
             })
-        } else {
+        }
+        content.addView(sheetRow("🎯   Releases kiezen", 0xFF0E2A2E.toInt()) {
+            showReleasePicker("m", m.optString("title") + (m.optInt("year").takeIf { it > 0 }?.let { " ($it)" } ?: ""), "/release?movieId=${m.optInt("id")}")
+        })
+        if (!(m.optBoolean("hasFile") && path.isNotEmpty())) {
             content.addView(sheetRow("🔍   Nu zoeken in Radarr", 0xFFFFC230.toInt(), dark = true) {
                 thread {
                     val r = runCatching { radarr.post("/command", JSONObject().put("name", "MoviesSearch").put("movieIds", JSONArray().put(m.optInt("id")))) }
@@ -9246,6 +9259,413 @@ class MainActivity : Activity() {
             })
         }
         dialog.show()
+    }
+
+    // ================= Downloads: SABnzbd / NZBGet + releases zelf kiezen (Sonarr/Radarr) =================
+    private val downloader by lazy {
+        DownloaderApi({ prefs().getString("dl_type", "sab") ?: "sab" }, { prefs().getString("dl_url", "") ?: "" },
+            { prefs().getString("dl_key", "") ?: "" }, { prefs().getString("dl_user", "") ?: "" }, { prefs().getString("dl_pass", "") ?: "" })
+    }
+
+    private fun fmtMb(mb: Double): String = if (mb >= 1024) String.format(NL, "%.1f GB", mb / 1024) else String.format(NL, "%.0f MB", mb)
+    private fun fmtSpeed(bps: Double): String = when {
+        bps >= 1048576 -> String.format(NL, "%.1f MB/s", bps / 1048576)
+        bps >= 1024 -> String.format(NL, "%.0f KB/s", bps / 1024)
+        else -> "0 KB/s"
+    }
+
+    /** Tegel "Downloads" op Multimedia. */
+    private fun downloadsTile(second: Boolean): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        contentDescription = "Downloads"
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_downloads)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = "Downloads"; textSize = 13f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+        })
+        setupTile(0xFF0E2A2E.toInt(), second) { showDownloads() }
+    }
+
+    /** Adres en sleutel van SABnzbd of NZBGet (blijft alleen in de app op dit toestel). */
+    private fun showDownloaderSettings(onSaved: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        var type = prefs().getString("dl_type", "sab") ?: "sab"
+        val typeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(4)) }
+        box.addView(typeRow)
+        fun field(hint: String, key: String, secret: Boolean) = EditText(this).apply {
+            this.hint = hint; setText(prefs().getString(key, "")); setSingleLine()
+            if (secret) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            box.addView(this)
+        }
+        val url = field("Adres, bijv. 192.168.50.10:8080", "dl_url", false)
+        val key = field("API-sleutel (Config → General)", "dl_key", true)
+        val user = field("Gebruiker (NZBGet: Settings → Security)", "dl_user", false)
+        val pass = field("Wachtwoord", "dl_pass", true)
+        val status = TextView(this).apply { setPadding(0, dp(10), 0, 0); textSize = 13f }
+        box.addView(status)
+        fun paintType() {
+            typeRow.removeAllViews()
+            listOf("sab" to "SABnzbd", "nzbget" to "NZBGet").forEach { (k, t) ->
+                typeRow.addView(TextView(this).apply {
+                    text = t; textSize = 14f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+                    setTextColor(if (k == type) 0xFF062430.toInt() else Color.WHITE)
+                    background = GradientDrawable().apply { setColor(if (k == type) 0xFF4DD0E1.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(10).toFloat() }
+                    layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(6) }
+                    isClickable = true
+                    setOnClickListener { type = k; paintType() }
+                })
+            }
+            key.visibility = if (type == "sab") View.VISIBLE else View.GONE
+            user.visibility = if (type == "nzbget") View.VISIBLE else View.GONE
+            pass.visibility = if (type == "nzbget") View.VISIBLE else View.GONE
+            url.hint = if (type == "sab") "Adres, bijv. 192.168.50.10:8080" else "Adres, bijv. 192.168.50.10:6789"
+        }
+        paintType()
+        val d = SheetAlert(this).setTitle("Downloadprogramma").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Opslaan en testen", null).setNegativeButton("Sluiten", null).show()
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            prefs().edit().putString("dl_type", type).putString("dl_url", url.text.toString().trim())
+                .putString("dl_key", key.text.toString().trim()).putString("dl_user", user.text.toString().trim())
+                .apply { if (pass.text.isNotEmpty()) putString("dl_pass", pass.text.toString()) }.apply()
+            status.text = "Testen…"; status.setTextColor(0xFFB0B0B0.toInt())
+            thread {
+                val r = runCatching { downloader.ping() }
+                runOnUiThread {
+                    if (r.isSuccess) { status.text = "Werkt ✓ · ${r.getOrNull()}"; status.setTextColor(0xFF7CE38A.toInt()); onSaved() }
+                    else { status.text = "Geen verbinding: ${r.exceptionOrNull()?.message}"; status.setTextColor(0xFFFF8A80.toInt()) }
+                }
+            }
+        }
+    }
+
+    /** Downloads-scherm: status en bediening van de downloader, wachtrij, binnenkort, klaar. */
+    private fun showDownloads() {
+        if (!downloader.configured()) { showDownloaderSettings { if (downloader.configured()) showDownloads() }; return }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(16)) }
+        val dialog = sheetDialog(content)
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "Downloads"; textSize = 20f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Bibliotheek ›"; textSize = 14f; setTextColor(0xFF4DD0E1.toInt()); setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(10), dp(8), dp(10), dp(8)); isClickable = true
+                setOnClickListener { dialog.dismiss(); showLibrary() }
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "⚙"; textSize = 20f; setTextColor(0xFFB0B0B0.toInt()); setPadding(dp(10), dp(4), dp(4), dp(4)); isClickable = true
+                contentDescription = "Instellingen downloadprogramma"
+                setOnClickListener { dialog.dismiss(); showDownloaderSettings { } }
+            })
+        })
+        // Statuskaart
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(14).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+        }
+        val stateLine = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD) }
+        val speed = TextView(this).apply { textSize = 30f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD) }
+        val sub = TextView(this).apply { textSize = 13f; setTextColor(0xFFA8A8A8.toInt()) }
+        card.addView(stateLine); card.addView(speed); card.addView(sub)
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
+        fun btn(t: String) = TextView(this).apply {
+            text = t; textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            background = GradientDrawable().apply { setColor(0xFF3A3A3A.toInt()); cornerRadius = dp(12).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(6) }
+            isClickable = true
+        }
+        val pauseBtn = btn("❚❚  Pauzeren"); val limitBtn = btn("Snelheid: max"); val laterBtn = btn("Pauze voor…")
+        btnRow.addView(pauseBtn); btnRow.addView(limitBtn); btnRow.addView(laterBtn)
+        card.addView(btnRow)
+        content.addView(card)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(ScrollView(this).apply {
+            addView(body)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55).toInt())
+        })
+        var last: DownloaderApi.Status? = null
+        var open = true
+        fun act(what: String, f: () -> Unit) = thread {
+            val r = runCatching { f() }
+            runOnUiThread { if (r.isFailure) Toast.makeText(this, "$what mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show() }
+        }
+        var refresh: () -> Unit = {}
+        pauseBtn.setOnClickListener { val paused = last?.paused == true; act("Pauzeren") { if (paused) downloader.resumeAll() else downloader.pauseAll() }; handler.postDelayed({ refresh() }, 600) }
+        limitBtn.setOnClickListener {
+            if (downloader.isNzbget()) {
+                val opts = listOf("Geen limiet" to 0, "50 MB/s" to 51200, "20 MB/s" to 20480, "5 MB/s" to 5120)
+                SheetAlert(this).setTitle("Snelheid").setItems(opts.map { it.first }.toTypedArray()) { _, i ->
+                    act("Snelheid") { downloader.setLimit(null, opts[i].second) }; handler.postDelayed({ refresh() }, 600)
+                }.show()
+            } else {
+                val opts = listOf("Geen limiet" to 100, "75%" to 75, "50%" to 50, "25%" to 25)
+                SheetAlert(this).setTitle("Snelheid (van je maximum)").setItems(opts.map { it.first }.toTypedArray()) { _, i ->
+                    act("Snelheid") { downloader.setLimit(opts[i].second) }; handler.postDelayed({ refresh() }, 600)
+                }.show()
+            }
+        }
+        laterBtn.setOnClickListener {
+            val c = java.util.Calendar.getInstance()
+            val toSeven = ((24 * 60 - (c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE))) + 7 * 60) % (24 * 60)
+            val opts = listOf("30 minuten" to 30, "1 uur" to 60, "3 uur" to 180, "Tot 07:00" to toSeven)
+            SheetAlert(this).setTitle("Pauzeren voor").setItems(opts.map { it.first }.toTypedArray()) { _, i ->
+                act("Pauzeren") { downloader.pauseFor(opts[i].second) }; handler.postDelayed({ refresh() }, 600)
+            }.show()
+        }
+        fun header(t: String) = body.addView(TextView(this).apply {
+            text = t.uppercase(NL); textSize = 12f; letterSpacing = 0.06f; setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFCCCCCC.toInt()); setPadding(dp(2), dp(16), 0, dp(8))
+        })
+        fun rowBox() = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+        }
+        fun bar(pct: Int, color: Int) = LinearLayout(this).apply {
+            background = GradientDrawable().apply { setColor(0xFF3A3A3A.toInt()); cornerRadius = dp(3).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)).apply { topMargin = dp(6); bottomMargin = dp(4) }
+            addView(View(this@MainActivity).apply { background = GradientDrawable().apply { setColor(color); cornerRadius = dp(3).toFloat() } },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, pct.coerceIn(0, 100).toFloat()))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - pct.coerceIn(0, 100)).toFloat()))
+        }
+        val clock = java.text.SimpleDateFormat("HH:mm", NL)
+        val dayClock = java.text.SimpleDateFormat("EEE HH:mm", NL)
+        var upcoming: List<Triple<Long, String, String>>? = null
+        refresh = refresh@{
+            if (!open) return@refresh
+            thread {
+                val st = runCatching { downloader.status() }
+                val hist = runCatching { downloader.history(6) }.getOrNull()
+                if (upcoming == null) upcoming = runCatching {
+                    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT)
+                    val start = fmt.format(java.util.Date()); val end = fmt.format(java.util.Date(System.currentTimeMillis() + 8 * 86_400_000L))
+                    val iso = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.ROOT).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                    val out = ArrayList<Triple<Long, String, String>>()
+                    if (sonarr.configured()) sonarr.arr("/calendar?start=$start&end=$end&includeSeries=true").let { a ->
+                        for (i in 0 until a.length()) a.getJSONObject(i).let { e ->
+                            if (e.optBoolean("hasFile")) return@let
+                            val t = runCatching { iso.parse(e.optString("airDateUtc").take(19))?.time }.getOrNull() ?: return@let
+                            out.add(Triple(t, e.optJSONObject("series")?.optString("title").orEmpty(), "S%02dE%02d · %s".format(e.optInt("seasonNumber"), e.optInt("episodeNumber"), e.optString("title"))))
+                        }
+                    }
+                    if (radarr.configured()) radarr.arr("/calendar?start=$start&end=$end").let { a ->
+                        for (i in 0 until a.length()) a.getJSONObject(i).let { m ->
+                            if (m.optBoolean("hasFile")) return@let
+                            val d = m.optString("digitalRelease").ifEmpty { m.optString("physicalRelease") }.take(19)
+                            val t = runCatching { iso.parse(d)?.time }.getOrNull() ?: return@let
+                            out.add(Triple(t, m.optString("title"), "Film · verwacht"))
+                        }
+                    }
+                    out.sortedBy { it.first }.take(6)
+                }.getOrNull() ?: emptyList()
+                runOnUiThread {
+                    if (!open) return@runOnUiThread
+                    val s = st.getOrNull()
+                    if (s == null) {
+                        stateLine.text = "${downloader.name()} niet bereikbaar"; stateLine.setTextColor(0xFFFF8A80.toInt())
+                        speed.text = "—"; sub.text = st.exceptionOrNull()?.message ?: ""
+                    } else {
+                        last = s
+                        stateLine.setTextColor(Color.WHITE)
+                        stateLine.text = "${downloader.name()} · " + when {
+                            s.paused && s.pausedUntil != null -> "gepauzeerd tot ${clock.format(java.util.Date(s.pausedUntil))}"
+                            s.paused -> "gepauzeerd"
+                            s.items.isEmpty() -> "niets in de wachtrij"
+                            else -> "aan het downloaden"
+                        }
+                        speed.text = if (s.paused) "❚❚" else fmtSpeed(s.bytesPerSec)
+                        sub.text = listOfNotNull(
+                            "${s.items.size} in wachtrij",
+                            s.leftMb.takeIf { it > 0 }?.let { "nog ${fmtMb(it)}" },
+                            s.secondsLeft?.takeIf { !s.paused }?.let { "klaar ${clock.format(java.util.Date(System.currentTimeMillis() + it * 1000))}" },
+                        ).joinToString(" · ")
+                        pauseBtn.text = if (s.paused) "▶  Hervatten" else "❚❚  Pauzeren"
+                        limitBtn.text = s.limitPct?.let { "Snelheid: $it%" } ?: "Snelheid: max"
+                    }
+                    body.removeAllViews()
+                    header("Wachtrij")
+                    val items = s?.items.orEmpty()
+                    if (items.isEmpty()) body.addView(TextView(this).apply { text = "Leeg"; textSize = 13f; setTextColor(0xFF888888.toInt()) })
+                    items.forEach { item ->
+                        body.addView(rowBox().apply {
+                            addView(TextView(this@MainActivity).apply {
+                                text = item.name; textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+                                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                            })
+                            addView(bar(item.pct, if (item.paused) 0xFF777777.toInt() else 0xFF4DD0E1.toInt()))
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${item.status} · ${fmtMb(item.sizeMb - item.leftMb)} van ${fmtMb(item.sizeMb)} · ${item.pct}%"
+                                textSize = 12f; setTextColor(0xFFA8A8A8.toInt())
+                            })
+                            isClickable = true
+                            setOnClickListener {
+                                SheetAlert(this@MainActivity).setTitle(item.name)
+                                    .setItems(arrayOf(if (item.paused) "▶  Hervatten" else "❚❚  Pauzeren", "🗑  Verwijderen")) { _, i ->
+                                        if (i == 0) { act("Wijzigen") { if (item.paused) downloader.resumeItem(item.id) else downloader.pauseItem(item.id) }; handler.postDelayed({ refresh() }, 600) }
+                                        else SheetAlert(this@MainActivity).setTitle("Verwijderen?")
+                                            .setMessage("${item.name}\n\nDe download en de al binnengehaalde delen worden verwijderd.")
+                                            .setPositiveButton("Verwijderen") { _, _ -> act("Verwijderen") { downloader.deleteItem(item.id) }; handler.postDelayed({ refresh() }, 800) }
+                                            .setNegativeButton("Annuleren", null).show()
+                                    }.show()
+                            }
+                        })
+                    }
+                    upcoming?.takeIf { it.isNotEmpty() }?.let { up ->
+                        header("Binnenkort")
+                        up.forEach { (t, title, what) ->
+                            body.addView(rowBox().apply {
+                                addView(TextView(this@MainActivity).apply { text = title; textSize = 14f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "${if (android.text.format.DateUtils.isToday(t)) "vandaag " + clock.format(java.util.Date(t)) else dayClock.format(java.util.Date(t))} · $what"
+                                    textSize = 12f; setTextColor(0xFFA8A8A8.toInt()); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                                })
+                            })
+                        }
+                    }
+                    hist?.takeIf { it.isNotEmpty() }?.let { h ->
+                        header("Klaar")
+                        h.forEach { d ->
+                            body.addView(rowBox().apply {
+                                addView(TextView(this@MainActivity).apply {
+                                    text = (if (d.ok) "✓  " else "✕  ") + d.name; textSize = 14f; setTypeface(typeface, Typeface.BOLD)
+                                    setTextColor(if (d.ok) Color.WHITE else 0xFFFF8A80.toInt()); maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                                })
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "${if (android.text.format.DateUtils.isToday(d.time)) "vandaag " + clock.format(java.util.Date(d.time)) else dayClock.format(java.util.Date(d.time))} · ${fmtMb(d.sizeMb)}" + if (d.ok) "" else " · mislukt"
+                                    textSize = 12f; setTextColor(0xFFA8A8A8.toInt())
+                                })
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        val tick = object : Runnable { override fun run() { if (!open) return; refresh(); handler.postDelayed(this, 3_000) } }
+        dialog.setOnDismissListener { open = false }
+        dialog.show()
+        handler.post(tick)
+    }
+
+    /**
+     * Releases zelf kiezen (interactief zoeken in Sonarr/Radarr): alle releases die de indexers vinden,
+     * met naam, grootte, leeftijd en kwaliteit; filteren op een woord, sorteren, en de gekozen downloaden.
+     * [path] bijv. "/release?movieId=5", "/release?seriesId=3&seasonNumber=2" (seasonpack) of "/release?episodeId=9".
+     */
+    private fun showReleasePicker(kind: String, title: String, path: String) {
+        val api = if (kind == "s") sonarr else radarr
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(16)) }
+        val dialog = sheetDialog(content)
+        content.addView(TextView(this).apply { text = "Releases kiezen"; textSize = 20f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD) })
+        content.addView(TextView(this).apply { text = title; textSize = 13f; setTextColor(0xFFA8A8A8.toInt()); setPadding(0, dp(2), 0, dp(8)) })
+        val filter = EditText(this).apply {
+            hint = "Filter op naam, bijv. 2160p, remux, NL"; setHintTextColor(0xFF777777.toInt()); setTextColor(Color.WHITE); setSingleLine(); textSize = 15f
+            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(20).toFloat() }
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+        }
+        content.addView(filter)
+        val sortRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, dp(6)) }
+        content.addView(sortRow)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(ScrollView(this).apply {
+            addView(list)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.62).toInt())
+        })
+        list.addView(TextView(this).apply { text = "Zoeken bij alle indexers… dit kan even duren"; textSize = 13f; setTextColor(0xFF888888.toInt()) })
+        var all: List<JSONObject> = emptyList()
+        var sort = "score"
+        var hideRejected = false
+        fun render() {
+            list.removeAllViews()
+            val q = filter.text.toString().trim().lowercase(NL).split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val shown = all.filter { r -> val t = r.optString("title").lowercase(NL); q.all { t.contains(it) } }
+                .filter { !hideRejected || !it.optBoolean("rejected") }
+                .let { l ->
+                    when (sort) {
+                        "size" -> l.sortedByDescending { it.optLong("size") }
+                        "age" -> l.sortedBy { it.optDouble("ageMinutes", it.optDouble("ageHours", 0.0) * 60) }
+                        else -> l.sortedWith(compareBy<JSONObject> { it.optBoolean("rejected") }
+                            .thenByDescending { it.optInt("qualityWeight") }.thenByDescending { it.optInt("customFormatScore") })
+                    }
+                }
+            if (shown.isEmpty()) { list.addView(TextView(this).apply { text = if (all.isEmpty()) "Niets gevonden" else "Niets dat aan het filter voldoet"; textSize = 13f; setTextColor(0xFF888888.toInt()) }); return }
+            shown.take(150).forEach { r ->
+                val rejected = r.optBoolean("rejected")
+                val quality = r.optJSONObject("quality")?.optJSONObject("quality")?.optString("name").orEmpty()
+                val ageH = r.optDouble("ageHours", 0.0)
+                val age = if (ageH < 48) "${ageH.toInt()} u" else "${r.optInt("age")} d"
+                val reasons = r.optJSONArray("rejections")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+                list.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                    addView(TextView(this@MainActivity).apply {
+                        text = r.optString("title"); textSize = 13f; setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(if (rejected) 0xFFB0B0B0.toInt() else Color.WHITE)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = listOfNotNull(quality.ifEmpty { null }, fmtMb(r.optLong("size") / 1048576.0), age, r.optString("indexer").ifEmpty { null },
+                            r.optInt("customFormatScore").takeIf { it != 0 }?.let { "score $it" },
+                            if (r.optBoolean("fullSeason")) "heel seizoen" else null).joinToString(" · ")
+                        textSize = 12f; setTextColor(0xFF4DD0E1.toInt()); setPadding(0, dp(3), 0, 0)
+                    })
+                    if (rejected && reasons.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                        text = "⚠ " + reasons.joinToString(" · "); textSize = 11f; setTextColor(0xFFFFC966.toInt()); setPadding(0, dp(3), 0, 0)
+                    })
+                    isClickable = true
+                    setOnClickListener {
+                        SheetAlert(this@MainActivity).setTitle("Deze downloaden?")
+                            .setMessage(r.optString("title") + "\n\n" + listOf(quality, fmtMb(r.optLong("size") / 1048576.0), r.optString("indexer")).filter { it.isNotEmpty() }.joinToString(" · ") +
+                                (if (rejected) "\n\n⚠ ${if (kind == "s") "Sonarr" else "Radarr"} zou deze zelf niet kiezen:\n• " + reasons.joinToString("\n• ") else ""))
+                            .setPositiveButton("Downloaden") { _, _ ->
+                                thread {
+                                    val res = runCatching { api.post("/release", JSONObject().put("guid", r.optString("guid")).put("indexerId", r.optInt("indexerId"))) }
+                                    runOnUiThread {
+                                        Toast.makeText(this@MainActivity, if (res.isSuccess) "Naar ${downloader.name()} gestuurd" else "Mislukt: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                                        if (res.isSuccess) dialog.dismiss()
+                                    }
+                                }
+                            }
+                            .setNegativeButton("Annuleren", null).show()
+                    }
+                })
+            }
+        }
+        fun paintSort() {
+            sortRow.removeAllViews()
+            listOf("score" to "Beste eerst", "size" to "Grootste", "age" to "Nieuwste", "rej" to "Alleen geschikt").forEach { (k, t) ->
+                val on = if (k == "rej") hideRejected else sort == k
+                sortRow.addView(TextView(this).apply {
+                    text = t; textSize = 12f; setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(if (on) 0xFF062430.toInt() else Color.WHITE)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = GradientDrawable().apply { setColor(if (on) 0xFF4DD0E1.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+                    isClickable = true
+                    setOnClickListener { if (k == "rej") hideRejected = !hideRejected else sort = k; paintSort(); render() }
+                })
+            }
+        }
+        paintSort()
+        filter.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { if (all.isNotEmpty()) render() }
+        })
+        dialog.show()
+        thread {
+            val r = runCatching { api.arr(path) }
+            runOnUiThread {
+                if (!dialog.isShowing) return@runOnUiThread
+                r.onFailure { list.removeAllViews(); list.addView(TextView(this).apply { text = "Zoeken mislukt: ${it.message}"; textSize = 13f; setTextColor(0xFFFF8A80.toInt()) }) }
+                r.onSuccess { a -> all = (0 until a.length()).map { a.getJSONObject(it) }; render() }
+            }
+        }
     }
 
     /** Lang indrukken in de bibliotheek: volgen aan/uit, kwaliteit wijzigen of verwijderen. */

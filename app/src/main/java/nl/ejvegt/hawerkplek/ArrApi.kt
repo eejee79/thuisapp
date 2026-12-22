@@ -19,7 +19,8 @@ class ArrApi(private val base: () -> String, private val key: () -> String, priv
         val conn = URL("$b/api/v3$path").openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 6_000
-        conn.readTimeout = 20_000
+        // Releases zoeken (interactief) vraagt alle indexers af: dat kan een minuut duren
+        conn.readTimeout = if (path.startsWith("/release") && method == "GET") 120_000 else 20_000
         conn.setRequestProperty("X-Api-Key", key().trim())
         conn.setRequestProperty("Accept", "application/json")
         if (body != null) {
