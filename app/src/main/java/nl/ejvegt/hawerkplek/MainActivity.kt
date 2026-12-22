@@ -7517,7 +7517,7 @@ class MainActivity : Activity() {
             "films" to { second -> searchTile(second) },
             "library" to { second -> libraryTile(second) },
             "downloads" to { second -> downloadsTile(second) },
-        ) + MEDIA_APPS.filter { it.pkg != KODI_PKG }.map { app -> app.pkg to { second: Boolean -> appTile(app, second) } }
+        ) + MEDIA_APPS.filter { it.pkg != KODI_PKG && it.pkg != "com.netflix.ninja" }.map { app -> app.pkg to { second: Boolean -> appTile(app, second) } }
 
     private fun tileOrder(): List<String> {
         val all = tileMakers().map { it.first }
