@@ -2151,16 +2151,33 @@ class MainActivity : Activity() {
             video.attach(p); controls.player = p
             p.volume = if (camSoundOn) 1f else 0f
             p.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+            // Spoelbaar afspelen via Frigate's VOD (HLS) over de HA-koppeling; lukt dat niet (of loopt de
+            // gebeurtenis nog), dan de losse clip.mp4 (die heeft geen vaste lengte, dus spoelen gaat daar niet)
+            val vodUrl = if (e.endTime > 0) {
+                val st = e.time / 1000 - 5; val en = e.endTime / 1000 + 5
+                "$base/api/frigate/${e.cam.frigateId}/vod/${Uri.encode(e.cam.frigateCam)}/start/$st/end/$en/index.m3u8"
+            } else null
+            var onVod = vodUrl != null
+            fun playClip() {
+                p.setMediaItem(androidx.media3.common.MediaItem.fromUri("$base$notif/clip.mp4"))
+                p.prepare()
+            }
             p.addListener(object : androidx.media3.common.Player.Listener {
                 override fun onRenderedFirstFrame() { img.visibility = View.GONE }
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    if (onVod) { onVod = false; playClip(); return }
                     label.text = label.text.toString() + "  ·  clip niet beschikbaar"
                 }
             })
-            // Clip wordt pas na afloop van de gebeurtenis compleet; nog bezig: even later opnieuw
-            p.setMediaItem(androidx.media3.common.MediaItem.fromUri("$base$notif/clip.mp4"))
             p.playWhenReady = true
-            p.prepare()
+            if (vodUrl != null) {
+                val ds = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                    .setDefaultRequestProperties(mapOf("Authorization" to "Bearer ${haToken()}"))
+                    .setAllowCrossProtocolRedirects(true)
+                p.setMediaSource(androidx.media3.exoplayer.hls.HlsMediaSource.Factory(ds)
+                    .createMediaSource(androidx.media3.common.MediaItem.fromUri(vodUrl)))
+                p.prepare()
+            } else playClip()
             bar.visibility = View.VISIBLE
             fun mmss(ms: Long) = (ms / 1000).let { "${it / 60}:${String.format(NL, "%02d", it % 60)}" }
             var dragging = false
