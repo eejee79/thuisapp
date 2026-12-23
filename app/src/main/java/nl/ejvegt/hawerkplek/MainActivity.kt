@@ -2105,17 +2105,43 @@ class MainActivity : Activity() {
         root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(controls, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
-            .apply { bottomMargin = dp(44) })
-        // Vaste voortgangsbalk onderaan (altijd zichtbaar bij een clip): tijd + slepen om te spoelen
-        val posText = TextView(this).apply { textSize = 12f; setTextColor(Color.WHITE); setPadding(dp(12), 0, dp(4), 0); text = "0:00 / 0:00" }
-        val seek = android.widget.SeekBar(this).apply { max = 1000 }
+            .apply { bottomMargin = dp(64) })
+        // Vaste spoelbalk onderaan (altijd zichtbaar bij een clip): dikke balk met bolletje, verstreken en totale tijd
+        val accent = 0xFF4FC3F7.toInt()
+        val posText = TextView(this).apply { textSize = 15f; setTextColor(Color.WHITE); setTypeface(Typeface.MONOSPACE, Typeface.BOLD); setPadding(dp(14), 0, dp(6), 0); text = "0:00" }
+        val durText = TextView(this).apply { textSize = 15f; setTextColor(0xFFBBBBBB.toInt()); typeface = Typeface.MONOSPACE; setPadding(dp(6), 0, dp(14), 0); text = "0:00" }
+        val seek = android.widget.SeekBar(this).apply {
+            max = 1000
+            splitTrack = false
+            fun track(c: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(4).toFloat() }
+            progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
+                track(0x55FFFFFF),
+                android.graphics.drawable.ClipDrawable(track(0x99FFFFFF.toInt()), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL),
+                android.graphics.drawable.ClipDrawable(track(accent), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL),
+            )).apply {
+                setId(0, android.R.id.background); setId(1, android.R.id.secondaryProgress); setId(2, android.R.id.progress)
+                for (i in 0 until 3) setLayerHeight(i, dp(8)); for (i in 0 until 3) setLayerGravity(i, Gravity.CENTER_VERTICAL)
+            }
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(3), accent); setSize(dp(26), dp(26))
+            }
+            setPadding(dp(14), 0, dp(14), 0)
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x99000000.toInt()); visibility = View.GONE
+            setBackgroundColor(0xAA000000.toInt()); visibility = View.GONE
             addView(posText)
-            addView(seek, LinearLayout.LayoutParams(0, dp(44), 1f))
+            addView(seek, LinearLayout.LayoutParams(0, dp(64), 1f))
+            addView(durText)
         }
-        root.addView(bar, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM))
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM))
+        // Tijdens slepen groot in beeld: naar welke tijd en hoeveel seconden terug/vooruit
+        val seekHint = TextView(this).apply {
+            textSize = 26f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setPadding(dp(22), dp(14), dp(22), dp(14)); visibility = View.GONE
+            background = GradientDrawable().apply { setColor(0xCC000000.toInt()); cornerRadius = dp(16).toFloat() }
+        }
+        root.addView(seekHint, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         val fmt = java.text.SimpleDateFormat("EEE d MMM HH:mm:ss", NL)
         val label = TextView(this).apply {
             text = "${camIcon(e.sensor.kind)} ${e.sensor.kind}  ·  ${e.cam.name}  ·  ${fmt.format(java.util.Date(e.time))}"
@@ -2181,13 +2207,25 @@ class MainActivity : Activity() {
             bar.visibility = View.VISIBLE
             fun mmss(ms: Long) = (ms / 1000).let { "${it / 60}:${String.format(NL, "%02d", it % 60)}" }
             var dragging = false
+            var dragFrom = 0L
             seek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: android.widget.SeekBar?, v: Int, fromUser: Boolean) {
-                    if (fromUser && p.duration > 0) posText.text = "${mmss(p.duration * v / 1000)} / ${mmss(p.duration)}"
+                    if (!fromUser || p.duration <= 0) return
+                    val to = p.duration * v / 1000
+                    posText.text = mmss(to)
+                    val diff = (to - dragFrom) / 1000
+                    seekHint.text = mmss(to) + "\n" + when {
+                        diff < 0 -> "◀◀  ${-diff} s terug"
+                        diff > 0 -> "${diff} s vooruit  ▶▶"
+                        else -> "—"
+                    }
                 }
-                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) { dragging = true }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {
+                    dragging = true; dragFrom = p.currentPosition
+                    seekHint.text = mmss(dragFrom); seekHint.visibility = View.VISIBLE
+                }
                 override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
-                    dragging = false
+                    dragging = false; seekHint.visibility = View.GONE
                     if (p.duration > 0) p.seekTo(p.duration * seek.progress / 1000)
                 }
             })
@@ -2198,7 +2236,7 @@ class MainActivity : Activity() {
                     if (!dragging && dur > 0) {
                         seek.progress = (p.currentPosition * 1000 / dur).toInt()
                         seek.secondaryProgress = (p.bufferedPosition * 1000 / dur).toInt()
-                        posText.text = "${mmss(p.currentPosition)} / ${mmss(dur)}"
+                        posText.text = mmss(p.currentPosition); durText.text = mmss(dur)
                     }
                     handler.postDelayed(this, 250)
                 }
