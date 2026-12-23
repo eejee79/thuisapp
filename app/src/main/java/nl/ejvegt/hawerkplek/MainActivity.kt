@@ -2358,7 +2358,7 @@ class MainActivity : Activity() {
         box.addView(label("Bij"))
         val labelBoxes = FRIGATE_LABELS.map { (k, t) -> k to check(t, k in labels0).also { box.addView(it) } }
         box.addView(label("Camera's"))
-        val camBoxes = fc.map { c -> c to check(c.name, cams0.isEmpty() || c.frigateCam in cams0).also { box.addView(it) } }
+        val camBoxes = fc.map { c -> c to check(c.name, if (cams0.isEmpty()) c.frigateCam !in CameraAlertService.DEFAULT_MUTED else "*" in cams0 || c.frigateCam in cams0).also { box.addView(it) } }
         box.addView(TextView(this).apply {
             text = "Thuisbasis houdt een zuinige verbinding met Home Assistant open en meldt direct wat Frigate ziet, met foto. " +
                 "Een tik op de melding opent de opname. Hooguit één melding per minuut per camera. " +
@@ -2396,7 +2396,7 @@ class MainActivity : Activity() {
                 p.edit()
                     .putBoolean(CameraAlertService.KEY_ON, enable.isChecked)
                     .putString(CameraAlertService.KEY_LABELS, labels.joinToString(","))
-                    .putString(CameraAlertService.KEY_CAMS, if (sel.size == fc.size) "" else sel.joinToString(",") { it.frigateCam })
+                    .putString(CameraAlertService.KEY_CAMS, if (sel.size == fc.size) "*" else sel.joinToString(",") { it.frigateCam })
                     .putString(CameraAlertService.KEY_CID, fc.first().frigateId)
                     .apply()
                 if (enable.isChecked) {

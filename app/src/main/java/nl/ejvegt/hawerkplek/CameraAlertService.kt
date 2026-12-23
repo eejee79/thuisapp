@@ -35,7 +35,9 @@ class CameraAlertService : Service() {
         private const val PREFS = "ha_settings"
         const val KEY_ON = "cam_alerts_on"
         const val KEY_LABELS = "cam_alert_labels"      // Frigate-labels, bijv. person,car,dog
-        const val KEY_CAMS = "cam_alert_cams"          // Frigate-cameranamen; leeg = alle
+        const val KEY_CAMS = "cam_alert_cams"          // Frigate-cameranamen; leeg = alle behalve DEFAULT_MUTED, "*" = alle
+        /** Camera's die standaard geen meldingen geven (alleen opnemen). */
+        val DEFAULT_MUTED = setOf("voordeur")
         const val KEY_CID = "cam_alert_cid"            // Frigate-instantie in HA (voor de foto)
         private const val CH_WATCH = "camera_watch"
         private const val CH_ALERT = "camera_alert"
@@ -166,7 +168,8 @@ class CameraAlertService : Service() {
         val labels = prefs().getString(KEY_LABELS, "person")!!.split(',').filter { it.isNotEmpty() }
         val cams = prefs().getString(KEY_CAMS, "")!!.split(',').filter { it.isNotEmpty() }
         if (label !in labels) return
-        if (cams.isNotEmpty() && cam !in cams) return
+        if (cams.isEmpty()) { if (cam in DEFAULT_MUTED) return }
+        else if (cams != listOf("*") && cam !in cams) return
         notified.add(id); if (notified.size > 200) notified.remove(notified.first())
         val now = System.currentTimeMillis()
         if (now - (lastPerCam[cam] ?: 0L) < 60_000L) return   // hooguit één melding per minuut per camera
