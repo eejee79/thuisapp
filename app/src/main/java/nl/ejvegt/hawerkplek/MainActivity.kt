@@ -2097,7 +2097,15 @@ class MainActivity : Activity() {
     private fun openCamEvent(e: CamEvent) {
         val id = e.frigateEvent ?: return
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        val root = android.widget.FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val root = android.widget.FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            // Niet onder de status- en navigatiebalk van Android tekenen
+            setOnApplyWindowInsetsListener { v, ins ->
+                @Suppress("DEPRECATION")
+                v.setPadding(ins.systemWindowInsetLeft, ins.systemWindowInsetTop, ins.systemWindowInsetRight, ins.systemWindowInsetBottom)
+                ins
+            }
+        }
         // Bediening alleen op verzoek: tik op het beeld om te tonen/verbergen; knijpen/dubbeltik = zoomen
         val controls = androidx.media3.ui.PlayerControlView(this).apply { showTimeoutMs = 3_000; hide() }
         val video = ZoomVideoView(this) { if (controls.isVisible) controls.hide() else controls.show() }
@@ -2148,7 +2156,9 @@ class MainActivity : Activity() {
             textSize = 15f; setTextColor(Color.WHITE)
             setPadding(dp(16), dp(14), dp(16), dp(14)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
         }
-        root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        // Onder de knoppenrij (geluid, sluiten), zodat de tekst er niet onder door loopt
+        root.addView(label, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START)
+            .apply { topMargin = dp(52) })
         val close = TextView(this).apply {
             text = "✕"; textSize = 22f; setTextColor(Color.WHITE); setPadding(dp(18), dp(10), dp(18), dp(10)); setShadowLayer(6f, 0f, 0f, Color.BLACK)
             isClickable = true
