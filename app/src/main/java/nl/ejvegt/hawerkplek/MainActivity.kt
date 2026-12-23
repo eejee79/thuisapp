@@ -2104,7 +2104,18 @@ class MainActivity : Activity() {
         val img = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         root.addView(video, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(img, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        root.addView(controls, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        root.addView(controls, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+            .apply { bottomMargin = dp(44) })
+        // Vaste voortgangsbalk onderaan (altijd zichtbaar bij een clip): tijd + slepen om te spoelen
+        val posText = TextView(this).apply { textSize = 12f; setTextColor(Color.WHITE); setPadding(dp(12), 0, dp(4), 0); text = "0:00 / 0:00" }
+        val seek = android.widget.SeekBar(this).apply { max = 1000 }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x99000000.toInt()); visibility = View.GONE
+            addView(posText)
+            addView(seek, LinearLayout.LayoutParams(0, dp(44), 1f))
+        }
+        root.addView(bar, android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM))
         val fmt = java.text.SimpleDateFormat("EEE d MMM HH:mm:ss", NL)
         val label = TextView(this).apply {
             text = "${camIcon(e.sensor.kind)} ${e.sensor.kind}  ·  ${e.cam.name}  ·  ${fmt.format(java.util.Date(e.time))}"
@@ -2150,6 +2161,32 @@ class MainActivity : Activity() {
             p.setMediaItem(androidx.media3.common.MediaItem.fromUri("$base$notif/clip.mp4"))
             p.playWhenReady = true
             p.prepare()
+            bar.visibility = View.VISIBLE
+            fun mmss(ms: Long) = (ms / 1000).let { "${it / 60}:${String.format(NL, "%02d", it % 60)}" }
+            var dragging = false
+            seek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, v: Int, fromUser: Boolean) {
+                    if (fromUser && p.duration > 0) posText.text = "${mmss(p.duration * v / 1000)} / ${mmss(p.duration)}"
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) { dragging = true }
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    dragging = false
+                    if (p.duration > 0) p.seekTo(p.duration * seek.progress / 1000)
+                }
+            })
+            val tick = object : Runnable {
+                override fun run() {
+                    if (player !== p) return
+                    val dur = p.duration
+                    if (!dragging && dur > 0) {
+                        seek.progress = (p.currentPosition * 1000 / dur).toInt()
+                        seek.secondaryProgress = (p.bufferedPosition * 1000 / dur).toInt()
+                        posText.text = "${mmss(p.currentPosition)} / ${mmss(dur)}"
+                    }
+                    handler.postDelayed(this, 250)
+                }
+            }
+            handler.post(tick)
         } else label.text = label.text.toString() + "  ·  geen clip, alleen foto"
         d.show()
     }
