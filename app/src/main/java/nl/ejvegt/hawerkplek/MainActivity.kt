@@ -10495,6 +10495,96 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun ovNorm(x: String) = java.text.Normalizer.normalize(x.lowercase(NL), java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{M}"), "").replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
+    private fun ovLev(a: String, b: String): Int {
+        val d = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = d[0]; d[0] = i
+            for (j in 1..b.length) { val t = d[j]; d[j] = minOf(d[j] + 1, d[j - 1] + 1, prev + if (a[i - 1] == b[j - 1]) 0 else 1); prev = t }
+        }
+        return d[b.length]
+    }
+    /**
+     * Locaties zoeken tijdens het typen, ook met kleine tikfouten: eerst de tekst zelf; levert dat weinig op,
+     * dan ingekorte varianten (zonder de laatste letters, alleen het begin van de woorden) en alles rangschikken
+     * op gelijkenis met wat je typte.
+     */
+    private fun ovLocationsFuzzy(q: String): List<OvLoc> {
+        val n = ovNorm(q)
+        val words = n.split(' ').filter { it.isNotEmpty() }
+        val tries = LinkedHashSet<String>().apply {
+            add(q.trim())
+            if (n.length >= 5) { add(n.dropLast(1)); add(n.dropLast(2)) }
+            if (words.isNotEmpty() && words[0].length >= 5) add(words[0].take(4) + words.drop(1).joinToString("") { " " + it.take(3) })
+            if (words.size >= 2) add(words.maxByOrNull { it.length }!!.take(5))
+        }.filter { it.length >= 2 }
+        val found = LinkedHashMap<String, Pair<OvLoc, Int>>()
+        for ((k, t) in tries.withIndex()) {
+            val hits = runCatching { ovLocations(t) }.getOrDefault(emptyList())
+            hits.forEachIndexed { i, h -> found.putIfAbsent(h.id, h to (k * 10 + i)) }
+            if (k == 0 && hits.size >= 5) break      // de tekst zelf gaf genoeg: niet verder zoeken
+        }
+        fun score(l: OvLoc, order: Int): Double {
+            val lab = ovNorm(l.label)
+            val d = ovLev(n, lab.take(maxOf(n.length, 1))).toDouble() / maxOf(n.length, 1)
+            val bonus = if (ovNorm(l.label + " " + l.sub).contains(n)) -0.6 else 0.0
+            return d + bonus + order * 0.004
+        }
+        return found.values.sortedBy { (l, o) -> score(l, o) }.map { it.first }.take(8)
+    }
+
+    // ---------- Reisvoorkeuren (gefilterd in de app) ----------
+    private fun ovPrefExcl(): Set<String> = prefs().getString("ov_pref_excl", "")!!.split(',').filter { it.isNotBlank() }.toSet()
+    private fun ovPrefMaxTr(): Int = prefs().getInt("ov_pref_maxtr", -1)
+    private fun ovModeGroup(mode: String) = when (mode.lowercase()) {
+        "fasttrain", "train", "sprinter", "intercity", "rail" -> "train"; "bus" -> "bus"; "tram" -> "tram"
+        "subway", "metro" -> "metro"; "ferry", "boat" -> "ferry"; else -> "other"
+    }
+    private fun ovFitsPrefs(j: JSONObject): Boolean {
+        val excl = ovPrefExcl(); val max = ovPrefMaxTr()
+        if (max >= 0 && j.optInt("transfers") > max) return false
+        val legs = j.optJSONArray("legs") ?: return true
+        return (0 until legs.length()).none { ovModeGroup(legs.getJSONObject(it).optString("mode")) in excl }
+    }
+    private fun ovChoosePrefs(done: () -> Unit) {
+        val opts = listOf("train" to "Geen trein", "bus" to "Geen bus", "tram" to "Geen tram", "metro" to "Geen metro", "ferry" to "Geen veerboot")
+        val excl = ovPrefExcl()
+        val checked = BooleanArray(opts.size) { opts[it].first in excl }
+        val trOpts = listOf(-1 to "Overstappen: maakt niet uit", 1 to "Hooguit 1 overstap", 0 to "Alleen directe reizen")
+        var tr = ovPrefMaxTr()
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), 0) }
+        opts.forEachIndexed { i, (_, l) -> box.addView(android.widget.CheckBox(this).apply { text = l; setTextColor(Color.WHITE); isChecked = checked[i]; setOnCheckedChangeListener { _, c -> checked[i] = c } }) }
+        val rg = android.widget.RadioGroup(this).apply { setPadding(0, dp(8), 0, 0) }
+        trOpts.forEachIndexed { i, (v, l) -> rg.addView(android.widget.RadioButton(this).apply { id = 9100 + i; text = l; setTextColor(Color.WHITE); isChecked = v == tr }) }
+        rg.setOnCheckedChangeListener { _, id -> tr = trOpts.getOrNull(id - 9100)?.first ?: -1 }
+        box.addView(rg)
+        box.addView(ovText("9292 plant zelf; deze voorkeuren verbergen reizen die er niet aan voldoen.", 12f, 0xFF999999.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+        SheetAlert(this).setTitle("Reisvoorkeuren").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Opslaan") { _, _ ->
+                prefs().edit().putString("ov_pref_excl", opts.filterIndexed { i, _ -> checked[i] }.joinToString(",") { it.first }).putInt("ov_pref_maxtr", tr).apply()
+                done()
+            }.setNegativeButton("Annuleren", null).show()
+    }
+
+    /** Drukte zoals 9292 die meestuurt (hoger = drukker). */
+    private fun ovCrowd(n: Int) = when { n <= 0 -> null; n <= 2 -> "rustig"; n == 3 -> "gemiddeld"; else -> "druk" }
+
+    /** Een bus/tram/metro-stap uit 9292 terugvinden in de live gegevens van OVapi (blokkeert). */
+    private fun ovFindPass(l: JSONObject): OvPass {
+        val line = l.optString("line")
+        val from = l.optJSONObject("from") ?: throw IOException("Geen halte")
+        val ll = from.optJSONArray("latlong") ?: throw IOException("Geen ligging van de halte bekend")
+        val planned = ovTime(from.optString("time"))?.toLocalDateTime()
+        val stops = ovNearby(ll.optDouble(0), ll.optDouble(1), 200)
+        val codes = stops.flatMap { it.first.codes }.distinct().take(12)
+        if (codes.isEmpty()) throw IOException("Halte niet gevonden")
+        return ovDepartures(codes).filter { it.line.equals(line, true) }
+            .minByOrNull { pp -> planned?.let { pl -> pp.planned?.let { kotlin.math.abs(java.time.Duration.between(pl, it).toMinutes()) } } ?: 999L }
+            ?.takeIf { pp -> planned == null || pp.planned == null || kotlin.math.abs(java.time.Duration.between(planned, pp.planned).toMinutes()) <= 5 }
+            ?: throw IOException("Lijn $line staat (nog) niet in de live gegevens")
+    }
+
     private fun ovLocations(q: String): List<OvLoc> {
         val arr = haStats().ws(JSONObject().put("type", "ov_9292/locations").put("query", q)).optJSONArray("result") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { OvLoc.from(arr.optJSONObject(it)) }
@@ -10594,7 +10684,7 @@ class MainActivity : Activity() {
         }
         addView(top)
         val transfers = j.optInt("transfers")
-        addView(ovText(listOfNotNull(tag, "${j.optInt("duration_min")} min",
+        addView(ovText(listOfNotNull(tag, "${j.optInt("duration_min")} min", ovCrowd(j.optInt("occupancy"))?.let { "👥 $it" },
             if (transfers == 0) "direct" else "$transfers overstap" + if (transfers > 1) "pen" else "",
             if (cancelled) "VERVALLEN" else null).joinToString("  ·  "), 13f, if (cancelled) 0xFFFF6B6B.toInt() else 0xFFAAAAAA.toInt()).apply {
             setPadding(0, dp(2), 0, dp(8))
@@ -10722,6 +10812,76 @@ class MainActivity : Activity() {
                     })
                 }
                 j.optDouble("price", 0.0).takeIf { it > 0 }?.let { body.addView(ovText(String.format(NL, "Prijs ongeveer € %.2f", it), 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(10), 0, 0) }) }
+                ovCrowd(j.optInt("occupancy"))?.let { body.addView(ovText("👥 Verwachte drukte: $it", 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(4), 0, 0) }) }
+                // Volgen, agenda, delen
+                val rideLegs = (0 until legs.length()).map { legs.getJSONObject(it) }.filter { !it.optString("mode").equals("Walking", true) }
+                val firstFrom = (0 until legs.length()).firstNotNullOfOrNull { legs.getJSONObject(it).optJSONObject("from") }
+                val lastTo = (legs.length() - 1 downTo 0).firstNotNullOfOrNull { legs.getJSONObject(it).optJSONObject("to") }
+                val depZ = ovTime(firstFrom?.optString("time")); val arrZ = ovTime(lastTo?.optString("time"))
+                val title = "${(firstFrom?.optString("name") ?: "").replace(Regex("^Station "), "")} → ${(lastTo?.optString("name") ?: "").replace(Regex("^Station "), "")}"
+                val summaryText = buildString {
+                    append("Reis $title\n")
+                    for (l in (0 until legs.length()).map { legs.getJSONObject(it) }) {
+                        val f = l.optJSONObject("from"); val t = l.optJSONObject("to")
+                        if (l.optString("mode").equals("Walking", true)) { append("🚶 Lopen naar ${(t?.optString("name") ?: "").replace(Regex("^Station "), "")}\n"); continue }
+                        append("${ovHm(f?.optString("time"))} ${(f?.optString("name") ?: "").replace(Regex("^Station "), "")}")
+                        f?.optString("platform")?.takeIf { it.isNotEmpty() && it != "null" }?.let { append(" (spoor $it)") }
+                        append(" → ${l.optString("description").ifEmpty { l.optString("mode") }} ${l.optString("line")} richting ${l.optString("destination")}\n")
+                        append("${ovHm(t?.optString("time"))} ${(t?.optString("name") ?: "").replace(Regex("^Station "), "")}\n")
+                    }
+                }
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(14), 0, 0) }
+                fun act(label: String, onTap: () -> Unit) = actions.addView(ovText(label, 13f, Color.WHITE, true).apply {
+                    gravity = Gravity.CENTER; setPadding(dp(6), dp(10), dp(6), dp(10)); isClickable = true
+                    background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(12).toFloat() }
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+                    setOnClickListener { onTap() }
+                })
+                act("🔔 Volgen") {
+                    if (arrZ == null || rideLegs.isEmpty()) { Toast.makeText(this, "Niets om te volgen", Toast.LENGTH_SHORT).show(); return@act }
+                    Toast.makeText(this, "Ritten opzoeken…", Toast.LENGTH_SHORT).show()
+                    thread {
+                        val out = JSONArray(); val missing = ArrayList<String>()
+                        for (l in rideLegs) {
+                            val stop = (l.optJSONObject("from")?.optString("name") ?: "").replace(Regex("^Station "), "")
+                            val label = listOf(l.optString("description").takeIf { ovModeLogo(l.optString("mode")) == R.drawable.logo_ns }?.substringAfterLast(' ') ?: "", l.optString("line")).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { "Lijn ${l.optString("line")}" }
+                            if (ovModeLogo(l.optString("mode")) == R.drawable.logo_ns) {
+                                if (nsKey().isEmpty()) { missing.add(label); continue }
+                                out.put(JSONObject().put("kind", "ns").put("key", l.optString("line")).put("stop", stop).put("line", label))
+                            } else {
+                                val pp = runCatching { ovFindPass(l) }.getOrNull()
+                                if (pp == null) { missing.add(label); continue }
+                                out.put(JSONObject().put("kind", "ovapi").put("key", pp.journey).put("stop", pp.stopName.ifEmpty { stop }).put("line", "Lijn ${pp.line}"))
+                            }
+                        }
+                        runOnUiThread {
+                            if (out.length() == 0) { Toast.makeText(this, "Kon de ritten niet vinden in de live gegevens", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                            if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 4711)
+                            OvFollowService.start(this, JSONObject().put("title", title).put("legs", out).put("end", arrZ.toInstant().toEpochMilli() + 30 * 60_000L))
+                            Toast.makeText(this, "Reis wordt gevolgd tot aankomst" + if (missing.isNotEmpty()) " (zonder ${missing.joinToString(", ")})" else "", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                act("📅 Agenda") {
+                    runCatching {
+                        startActivity(Intent(Intent.ACTION_INSERT, android.provider.CalendarContract.Events.CONTENT_URI)
+                            .putExtra(android.provider.CalendarContract.Events.TITLE, "Reis $title")
+                            .putExtra(android.provider.CalendarContract.Events.DESCRIPTION, summaryText)
+                            .apply { depZ?.let { putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, it.toInstant().toEpochMilli()) }
+                                arrZ?.let { putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, it.toInstant().toEpochMilli()) } })
+                    }.onFailure { Toast.makeText(this, "Geen agenda-app gevonden", Toast.LENGTH_SHORT).show() }
+                }
+                act("↗ Delen") {
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, summaryText), "Reis delen"))
+                }
+                body.addView(actions)
+                OvFollowService.active(this)?.let { fol ->
+                    body.addView(ovText("🔔 Je volgt nu: ${fol.optString("title")} · stoppen", 12f, 0xFF4FC3F7.toInt()).apply {
+                        setPadding(dp(2), dp(10), 0, 0); isClickable = true
+                        setOnClickListener { OvFollowService.stop(this@MainActivity); text = "Volgen gestopt"; setTextColor(0xFF999999.toInt()) }
+                    })
+                }
             }
         }
     }
@@ -10737,21 +10897,10 @@ class MainActivity : Activity() {
             showOvRide(OvPass(line, dest, "TRAIN", null, null, "", "NS", "ns:$line", fromName), fromName)
             return
         }
-        val ll = from?.optJSONArray("latlong")
-        if (ll == null || ll.length() < 2) { Toast.makeText(this, "Geen ligging van de halte bekend", Toast.LENGTH_SHORT).show(); return }
-        val planned = ovTime(from.optString("time"))?.toLocalDateTime()
         Toast.makeText(this, "Rit zoeken…", Toast.LENGTH_SHORT).show()
         thread {
             // Halte → haltecodes (OpenStreetMap) → vertrekken (OVapi) → de rit met dit lijnnummer en deze tijd
-            val r = runCatching {
-                val stops = ovNearby(ll.optDouble(0), ll.optDouble(1), 200)
-                val codes = stops.flatMap { it.first.codes }.distinct().take(12)
-                if (codes.isEmpty()) throw IOException("Halte niet gevonden")
-                ovDepartures(codes).filter { it.line.equals(line, true) }
-                    .minByOrNull { pp -> planned?.let { pl -> pp.planned?.let { kotlin.math.abs(java.time.Duration.between(pl, it).toMinutes()) } } ?: 999L }
-                    ?.takeIf { pp -> planned == null || pp.planned == null || kotlin.math.abs(java.time.Duration.between(planned, pp.planned).toMinutes()) <= 5 }
-                    ?: throw IOException("Deze rit staat (nog) niet in de live gegevens")
-            }
+            val r = runCatching { ovFindPass(l) }
             runOnUiThread {
                 val pp = r.getOrNull() ?: run { Toast.makeText(this, r.exceptionOrNull()?.message ?: "Niet gevonden", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                 showOvRide(pp, pp.stopName.ifEmpty { fromName })
@@ -10774,7 +10923,7 @@ class MainActivity : Activity() {
         }) else into.addView(body)
         var seq = 0
         var stopTimer: (() -> Unit)? = null
-        val names = listOf("plan" to "🧭 Plannen", "routes" to "⭐ Mijn routes", "dep" to "🚏 Vertrektijden")
+        val names = listOf("plan" to "🧭 Plannen", "routes" to "⭐ Mijn routes", "dep" to "🚏 Vertrektijden", "dis" to "⚠ Storingen")
         var cur = prefs().getString("ov_tab", "plan") ?: "plan"
         val chips = names.map { (k, label) ->
             k to TextView(this).apply {
@@ -10797,6 +10946,7 @@ class MainActivity : Activity() {
             when (k) {
                 "plan" -> ovPlanTab(body, { seq })
                 "routes" -> ovRoutesTab(body, { seq })
+                "dis" -> ovDisruptionsTab(body, { seq })
                 else -> stopTimer = ovDeparturesTab(body, { seq })
             }
         }
@@ -10919,7 +11069,7 @@ class MainActivity : Activity() {
                 if (text.length < 2 || !input.hasFocus()) { sugg.removeAllViews(); return@Runnable }
                 val my = ++q
                 thread {
-                    val r = runCatching { ovLocations(text) }
+                    val r = runCatching { ovLocationsFuzzy(text) }
                     runOnUiThread {
                         if (my != q || mySeq != seqNow()) return@runOnUiThread
                         sugg.removeAllViews()
@@ -10942,7 +11092,7 @@ class MainActivity : Activity() {
             input.addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(e: android.text.Editable?) { if (picking) return; handler.removeCallbacks(run); handler.postDelayed(run, 350) }
+                override fun afterTextChanged(e: android.text.Editable?) { if (picking) return; handler.removeCallbacks(run); handler.postDelayed(run, 250) }
             })
             return input to sugg
         }
@@ -11024,6 +11174,11 @@ class MainActivity : Activity() {
         val whenRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(10)) }
         body.addView(whenRow2)
         whenRow2.addView(dateBtn); whenRow2.addView(timeBtn)
+        val prefBtn = ovPill("", 0xFF2A2A2A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); isClickable = true }
+        fun paintPref() { val n = ovPrefExcl().size + (if (ovPrefMaxTr() >= 0) 1 else 0); prefBtn.text = if (n == 0) "⚙ Voorkeuren" else "⚙ Voorkeuren ($n)" }
+        paintPref()
+        prefBtn.setOnClickListener { ovChoosePrefs { paintPref() } }
+        whenRow2.addView(prefBtn)
         dateBtn.setOnClickListener {
             // 9292 plant op weekdag + tijd: kiezen kan tot een week vooruit
             val today = java.time.LocalDate.now()
@@ -11079,17 +11234,54 @@ class MainActivity : Activity() {
                     results.removeAllViews()
                     val (id, rt) = r.getOrNull() ?: run { results.addView(ovText("Plannen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
                     val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                    results.addView(list)
-                    ovShowJourneys(list, rt, id)
+                    val earlierList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                     val seen = HashSet<String>()
                     var lastDep: java.time.ZonedDateTime? = null
+                    var firstDep: java.time.ZonedDateTime? = null
                     fun track(arr: JSONArray?) {
                         for (i in 0 until (arr?.length() ?: 0)) {
                             val j = arr!!.getJSONObject(i); seen.add(j.optString("id"))
-                            ovTime(j.optString("departure_actual").ifEmpty { j.optString("departure") })?.let { if (lastDep == null || it.isAfter(lastDep)) lastDep = it }
+                            ovTime(j.optString("departure_actual").ifEmpty { j.optString("departure") })?.let {
+                                if (lastDep == null || it.isAfter(lastDep)) lastDep = it
+                                if (firstDep == null || it.isBefore(firstDep)) firstDep = it
+                            }
                         }
                     }
                     track(rt.optJSONArray("upcoming"))
+                    // "Eerder": reizen vóór de eerste getoonde
+                    lateinit var earlierBtn: TextView
+                    earlierBtn = ovText("Eerder  ▴", 15f, 0xFF4FC3F7.toInt(), true).apply {
+                        gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(10)); isClickable = true
+                        background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+                        setOnClickListener {
+                            val f0 = firstDep ?: return@setOnClickListener
+                            val start = f0.minusMinutes(45)
+                            val t1 = String.format(NL, "%02d:%02d", start.hour, start.minute)
+                            val d1 = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")[start.dayOfWeek.value - 1]
+                            earlierBtn.text = "Eerdere reizen zoeken…"; earlierBtn.isEnabled = false
+                            thread {
+                                val rr = runCatching { planOnce(a, b, "departure", t1, d1) }
+                                runOnUiThread {
+                                    if (mySeq != seqNow()) return@runOnUiThread
+                                    earlierBtn.isEnabled = true; earlierBtn.text = "Eerder  ▴"
+                                    val (id2, rt2) = rr.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${rr.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                                    val up = rt2.optJSONArray("upcoming") ?: JSONArray()
+                                    val add = (0 until up.length()).map { up.getJSONObject(it) }.filter { j ->
+                                        val d = ovTime(j.optString("departure_actual").ifEmpty { j.optString("departure") })
+                                        d != null && d.isBefore(f0) && j.optString("id") !in seen && ovFitsPrefs(j)
+                                    }
+                                    add.reversed().forEach { j -> earlierList.addView(ovJourneyCard(j, id2), 0); seen.add(j.optString("id")) }
+                                    add.forEach { j -> ovTime(j.optString("departure_actual").ifEmpty { j.optString("departure") })?.let { if (it.isBefore(firstDep)) firstDep = it } }
+                                    if (add.isEmpty()) { firstDep = start; Toast.makeText(this@MainActivity, "Geen eerdere reizen gevonden; tik nog eens", Toast.LENGTH_SHORT).show() }
+                                }
+                            }
+                        }
+                    }
+                    results.addView(earlierBtn)
+                    results.addView(earlierList)
+                    results.addView(list)
+                    ovShowJourneys(list, rt, id)
                     // "Later": steeds de reizen na de laatst getoonde, zonder einde
                     lateinit var laterBtn: TextView
                     laterBtn = ovText("Later  ▾", 15f, 0xFF4FC3F7.toInt(), true).apply {
@@ -11111,7 +11303,7 @@ class MainActivity : Activity() {
                                     var added = 0
                                     for (i in 0 until up.length()) {
                                         val j = up.getJSONObject(i)
-                                        if (!seen.add(j.optString("id"))) continue
+                                        if (!seen.add(j.optString("id")) || !ovFitsPrefs(j)) continue
                                         list.addView(ovJourneyCard(j, id2)); added++
                                     }
                                     track(up)
@@ -11148,10 +11340,12 @@ class MainActivity : Activity() {
         if (target != null && timing != "now") into.addView(ovText((if (timing == "arrival") "Aankomst uiterlijk " else "Vertrek vanaf ") +
             ovTime(target)?.let { String.format(NL, "%s %02d:%02d", it.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, NL), it.hour, it.minute) }, 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(4), 0, dp(6)) })
         val earlier = rt.optJSONArray("earlier") ?: JSONArray()
-        for (i in 0 until earlier.length()) into.addView(ovJourneyCard(earlier.getJSONObject(i), routeId, "eerder").apply { alpha = 0.7f })
+        for (i in 0 until earlier.length()) earlier.getJSONObject(i).takeIf { ovFitsPrefs(it) }?.let { into.addView(ovJourneyCard(it, routeId, "eerder").apply { alpha = 0.7f }) }
         val up = rt.optJSONArray("upcoming") ?: JSONArray()
+        var hidden = 0
         if (up.length() == 0) into.addView(ovText("Geen reizen gevonden.", 13f, 0xFFAAAAAA.toInt()))
-        for (i in 0 until up.length()) into.addView(ovJourneyCard(up.getJSONObject(i), routeId))
+        for (i in 0 until up.length()) { val j = up.getJSONObject(i); if (ovFitsPrefs(j)) into.addView(ovJourneyCard(j, routeId)) else hidden++ }
+        if (hidden > 0) into.addView(ovText("$hidden reis" + (if (hidden > 1) "zen" else "") + " verborgen door je reisvoorkeuren", 12f, 0xFFFFB74D.toInt()).apply { setPadding(dp(2), 0, 0, dp(4)) })
         into.addView(ovText("Tik op een reis voor alle stappen, perrons en tussenstops.", 12f, 0xFF777777.toInt()).apply { setPadding(0, dp(4), 0, 0) })
     }
 
@@ -11427,6 +11621,83 @@ class MainActivity : Activity() {
         if (code !in 200..299) throw IOException("NS gaf fout $code")
         return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
     }
+    private fun nsGetText(path: String): String {
+        val k = nsKey()
+        if (k.isEmpty()) throw IOException("Geen NS-sleutel ingesteld")
+        val c = java.net.URL("https://gateway.apiportal.ns.nl$path").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 10_000; c.readTimeout = 20_000
+        c.setRequestProperty("Ocp-Apim-Subscription-Key", k); c.setRequestProperty("Accept", "application/json")
+        if (c.responseCode !in 200..299) throw IOException("NS gaf fout ${c.responseCode}")
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+    /** Storingen/werkzaamheden van NS (alles, of van één station). */
+    private fun nsDisruptions(station: String? = null): List<JSONObject> {
+        val txt = nsGetText(if (station == null) "/reisinformatie-api/api/v3/disruptions?isActive=true" else "/reisinformatie-api/api/v3/disruptions/station/${Uri.encode(station)}")
+        val arr = txt.trim().let { if (it.startsWith("[")) JSONArray(it) else JSONObject(it).optJSONArray("payload") ?: JSONArray() }
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.filter { it.optBoolean("isActive", true) }
+    }
+    /** Eén storing als kaart. */
+    private fun nsDisruptionCard(d: JSONObject): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10))
+        val type = d.optString("type")
+        val (icon, bg) = when (type) { "CALAMITY" -> "🚨" to 0xFF4A1C1C.toInt(); "DISRUPTION" -> "⚠️" to 0xFF3D2E12.toInt(); else -> "🛠" to 0xFF262626.toInt() }
+        background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(12).toFloat() }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+        addView(ovText("$icon  ${d.optString("title")}", 15f, Color.WHITE, true))
+        val ts = d.optJSONArray("timespans")?.optJSONObject(0)
+        val lines = listOfNotNull(
+            ts?.optJSONObject("situation")?.optString("label")?.takeIf { it.isNotEmpty() },
+            ts?.optJSONObject("cause")?.optString("label")?.takeIf { it.isNotEmpty() }?.let { "Oorzaak: $it" },
+            (ts?.optJSONObject("additionalTravelTime")?.optString("label") ?: d.optJSONObject("summaryAdditionalTravelTime")?.optString("label"))?.takeIf { it.isNotEmpty() },
+            d.optJSONObject("expectedDuration")?.optString("description")?.takeIf { it.isNotEmpty() },
+            ts?.optString("period")?.takeIf { it.isNotEmpty() } ?: d.optString("period").takeIf { it.isNotEmpty() },
+            d.optString("description").takeIf { it.isNotEmpty() },
+        )
+        lines.forEach { addView(ovText(it, 13f, 0xFFDDDDDD.toInt()).apply { setPadding(0, dp(3), 0, 0) }) }
+        val adv = ts?.optJSONArray("advices")
+        for (i in 0 until (adv?.length() ?: 0)) adv!!.optString(i).takeIf { it.isNotEmpty() }?.let { addView(ovText("→ $it", 13f, 0xFFFFD180.toInt()).apply { setPadding(0, dp(3), 0, 0) }) }
+    }
+
+    private fun ovDisruptionsTab(body: LinearLayout, seqNow: () -> Int) {
+        val mySeq = seqNow()
+        if (nsKey().isEmpty()) { body.addView(ovText("Voor storingen is je NS-sleutel nodig (Vertrektijden → Treinen toevoegen).", 14f, 0xFFAAAAAA.toInt())); return }
+        body.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
+        thread {
+            val r = runCatching { nsDisruptions() }
+            runOnUiThread {
+                if (mySeq != seqNow()) return@runOnUiThread
+                body.removeAllViews()
+                val all = r.getOrNull() ?: run { body.addView(ovText("Ophalen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                val now = all.filter { it.optString("type") != "MAINTENANCE" }
+                val work = all.filter { it.optString("type") == "MAINTENANCE" }
+                body.addView(ovText(if (now.isEmpty()) "✅ Geen storingen op het spoor" else "STORINGEN (${now.size})", 12f, if (now.isEmpty()) 0xFF69F0AE.toInt() else 0xFF999999.toInt(), true).apply { setPadding(dp(2), 0, 0, dp(6)) })
+                now.forEach { body.addView(nsDisruptionCard(it)) }
+                if (work.isNotEmpty()) {
+                    val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                    body.addView(ovText("🛠  Werkzaamheden (${work.size})  ▾", 14f, 0xFF4FC3F7.toInt(), true).apply {
+                        setPadding(dp(2), dp(12), 0, dp(8)); isClickable = true
+                        setOnClickListener { box.visibility = if (box.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+                    })
+                    work.forEach { box.addView(nsDisruptionCard(it)) }
+                    body.addView(box)
+                }
+                body.addView(ovText("Bron: NS · alleen het spoor; storingen bij bus en tram staan bij de vertrektijden.", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+            }
+        }
+    }
+
+    /** Beschikbare OV-fietsen bij een station (NS Places). */
+    private fun nsOvFiets(code: String): Int? = runCatching {
+        val o = nsGet("/places-api/v2/ovfiets?station_code=${Uri.encode(code)}")
+        val p = o.optJSONArray("payload") ?: return@runCatching null
+        var total = 0; var any = false
+        for (i in 0 until p.length()) {
+            val locs = p.optJSONObject(i)?.optJSONArray("locations") ?: continue
+            for (k in 0 until locs.length()) locs.optJSONObject(k)?.optJSONObject("extra")?.optString("rentalBikes")?.toIntOrNull()?.let { total += it; any = true }
+        }
+        if (any) total else null
+    }.getOrNull()
+
     private fun nsTime(x: String?): java.time.LocalDateTime? = runCatching {
         java.time.OffsetDateTime.parse(x!!, java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ"))
             .atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()
@@ -11748,7 +12019,7 @@ function setMe(lat,lon,zoom){meL.clearLayers();L.circleMarker([lat,lon],{radius:
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
             // Logo: NS voor treinstations, blauwe bustegel voor haltes
             addView(ImageView(this@MainActivity).apply {
-                setImageResource(if (s.code.startsWith("ns:")) R.drawable.logo_ns else R.drawable.ic_bus_badge)
+                setImageResource(if (s.code.startsWith("ns:") || s.code.startsWith("9292t:")) R.drawable.logo_ns else R.drawable.ic_bus_badge)
                 clipToOutline = true
                 background = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(Color.TRANSPARENT) }
                 contentDescription = if (s.code.startsWith("ns:")) "Treinstation" else "Bushalte"
@@ -11783,6 +12054,20 @@ function setMe(lat,lon,zoom){meL.clearLayers();L.circleMarker([lat,lon],{radius:
                 }
             })
             list.addView(head)
+            if (s.code.startsWith("ns:")) {
+                val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, 0) }
+                list.addView(info)
+                val code = s.code.removePrefix("ns:")
+                thread {
+                    val dis = runCatching { nsDisruptions(code) }.getOrDefault(emptyList())
+                    val bikes = nsOvFiets(code)
+                    runOnUiThread {
+                        if (stopped || mySeq != seqNow()) return@runOnUiThread
+                        dis.forEach { info.addView(nsDisruptionCard(it)) }
+                        bikes?.let { info.addView(ovText("🚲  OV-fiets: $it beschikbaar", 13f, 0xFFFFD54F.toInt(), true).apply { setPadding(dp(2), dp(4), 0, dp(2)) }) }
+                    }
+                }
+            }
             val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
             list.addView(rows)
             rows.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
@@ -11938,24 +12223,45 @@ function setMe(lat,lon,zoom){meL.clearLayers();L.circleMarker([lat,lon],{radius:
             list.removeAllViews(); list.addView(ovText("Zoeken…", 13f, 0xFF888888.toInt()))
             thread {
                 val r = runCatching {
-                    val words = q.lowercase(NL).split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    val trains = if (nsKey().isEmpty()) emptyList() else runCatching { nsStations() }.getOrDefault(emptyList())
-                    (trains + ovStops()).filter { s -> val hay = (s.town + " " + s.name).lowercase(NL); words.all { it in hay } }
-                        .sortedWith(compareBy<OvStop>({ !it.code.startsWith("ns:") }, { !it.name.lowercase(NL).startsWith(words.first()) && !it.town.lowercase(NL).startsWith(words.first()) }, { it.name.length })).take(30)
+                    // Zoeken via 9292 (volledig en tikfout-tolerant); alleen haltes en stations
+                    val stopWords = listOf("halte", "station", "metro", "tram", "veer", "pont")
+                    ovLocationsFuzzy(q).filter { l -> stopWords.any { w -> l.sub.lowercase(NL).contains(w) } }.map { l ->
+                        val train = l.sub.lowercase(NL).contains("treinstation")
+                        OvStop((if (train) "9292t:" else "9292:") + l.id, l.label, l.sub, l.lat, l.lon, emptyList())
+                    }
                 }
                 runOnUiThread {
                     if (mySeq != seqNow() || input.text.toString().trim() != q) return@runOnUiThread
                     list.removeAllViews()
                     val found = r.getOrNull() ?: run { list.addView(ovText("Haltes ophalen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
                     if (found.isEmpty()) list.addView(ovText("Geen halte gevonden.", 13f, 0xFFAAAAAA.toInt()))
-                    found.forEach { s -> list.addView(stopRow(s, false) { showStop(s) }) }
+                    found.forEach { s -> list.addView(stopRow(s, false) {
+                        // 9292-treffer omzetten: treinstation → NS-station; halte → haltecodes via OpenStreetMap
+                        Toast.makeText(this@MainActivity, "Halte openen…", Toast.LENGTH_SHORT).show()
+                        thread {
+                            val res = runCatching {
+                                if (s.code.startsWith("9292t:") && nsKey().isNotEmpty()) {
+                                    nsStations().map { st -> val d = FloatArray(1); android.location.Location.distanceBetween(s.lat, s.lon, st.lat, st.lon, d); st to d[0] }
+                                        .filter { it.second < 800 }.minByOrNull { it.second }?.first ?: throw IOException("Station niet gevonden bij NS")
+                                } else {
+                                    val near = ovNearby(s.lat, s.lon, 150)
+                                    val best = near.minByOrNull { ovLev(ovNorm(it.first.name), ovNorm(s.name.substringAfter(", "))) }?.first ?: throw IOException("Geen vertrektijden bekend voor deze halte")
+                                    OvStop(best.code, s.name, s.town, s.lat, s.lon, near.filter { ovNorm(it.first.name) == ovNorm(best.name) }.flatMap { it.first.codes }.ifEmpty { best.codes })
+                                }
+                            }
+                            runOnUiThread {
+                                if (mySeq != seqNow()) return@runOnUiThread
+                                res.getOrNull()?.let { showStop(it) } ?: Toast.makeText(this@MainActivity, res.exceptionOrNull()?.message ?: "Mislukt", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }) }
                 }
             }
         }
         input.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(e: android.text.Editable?) { handler.removeCallbacks(search); handler.postDelayed(search, 400) }
+            override fun afterTextChanged(e: android.text.Editable?) { handler.removeCallbacks(search); handler.postDelayed(search, 300) }
         })
         showHome()
         return { stop(); handler.removeCallbacks(search) }

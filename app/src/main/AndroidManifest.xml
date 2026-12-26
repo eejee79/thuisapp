@@ -71,6 +71,15 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Blijvende verbinding met de eigen Home Assistant-server om direct te melden als een eigen camera iets detecteert" />
         </service>
+        <!-- Reis volgen: meldt vertraging, uitval en spoorwijzigingen tot je aankomt -->
+        <service
+            android:name=".OvFollowService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Een gekozen OV-reis volgen tot aankomst en melden als die vertraging krijgt of uitvalt" />
+        </service>
         <receiver
             android:name=".CameraAlertBoot"
             android:exported="false">
