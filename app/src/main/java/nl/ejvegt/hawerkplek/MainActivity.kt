@@ -11364,12 +11364,13 @@ class MainActivity : Activity() {
                             var near = ovNearby(loc.latitude, loc.longitude, 700)
                             if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 1500)
                             if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 3000)
-                            // Treinstations (NS) erbij: de 3 dichtstbijzijnde binnen 15 km, bovenaan
+                            // Treinstations (NS) erbij: de 3 dichtstbijzijnde binnen 15 km
                             val trains = if (nsKey().isEmpty()) emptyList() else runCatching {
                                 nsStations().map { st -> val d = FloatArray(1); android.location.Location.distanceBetween(loc.latitude, loc.longitude, st.lat, st.lon, d); st to d[0] }
                                     .filter { it.second < 15_000 }.sortedBy { it.second }.take(3)
                             }.getOrDefault(emptyList())
-                            trains + near
+                            // Stations en haltes door elkaar, op afstand
+                            (trains + near).sortedBy { it.second }
                         }
                         runOnUiThread {
                             if (mySeq != seqNow()) return@runOnUiThread
