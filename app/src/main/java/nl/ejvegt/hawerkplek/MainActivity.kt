@@ -11287,6 +11287,7 @@ class MainActivity : Activity() {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.8).toInt())
         })
         var open = true
+        var followed = false
         fun t(x: String) = runCatching { java.time.LocalDateTime.parse(x) }.getOrNull()
         val tick = object : Runnable {
             override fun run() {
@@ -11349,9 +11350,12 @@ class MainActivity : Activity() {
                         if (!open) return@runOnUiThread
                         val veh = v.getOrNull()
                         if (veh != null) {
-                            js("setVehicles(" + ovVehJson(listOf(veh), { if (p.journey.startsWith("ns:")) "#003082" else "#7A1F3D" }, { p.line }) + ",false)")
+                            js("setVehicles(" + ovVehJson(listOf(veh), { if (p.journey.startsWith("ns:")) "#003082" else "#7A1F3D" }, { p.line }, big = true) + "," + (if (!followed) "true" else "false") + ")")
+                            followed = true
                             val now = java.time.LocalTime.now()
-                            liveText.text = String.format(NL, "📡 Live positie · bijgewerkt %02d:%02d:%02d", now.hour, now.minute, now.second)
+                            liveText.text = listOfNotNull("📡 Live", ovSpeed(veh).takeIf { it.isNotEmpty() }?.let { "rijdt $it" },
+                                String.format(NL, "bijgewerkt %02d:%02d:%02d", now.hour, now.minute, now.second)).joinToString(" · ")
+                            liveText.setTextColor(0xFF69F0AE.toInt()); liveText.textSize = 14f
                         } else liveText.text = v.exceptionOrNull()?.let { "Live positie ophalen mislukt: ${it.message}" } ?: "Geen live positie voor deze rit (nog niet vertrokken of geen gps-gegevens)"
                     }
                 }
@@ -11468,7 +11472,7 @@ class MainActivity : Activity() {
 
     // ---------- Live posities: OVapi GTFS-realtime (bus/tram/metro) en NS Virtual Train (treinen) ----------
 
-    private class OvVehicle(val id: String, val trip: String, val route: String, val label: String, val lat: Double, val lon: Double, val time: Long)
+    private class OvVehicle(val id: String, val trip: String, val route: String, val label: String, val lat: Double, val lon: Double, val time: Long, val speedKmh: Double = -1.0, val heading: Double = -1.0)
 
     /** Minimale protobuf-lezer (alleen wat GTFS-realtime nodig heeft). */
     private class Pb(val b: ByteArray, var p: Int, val end: Int) {
@@ -11495,7 +11499,7 @@ class MainActivity : Activity() {
             val t = feed.varint().toInt()
             if (t ushr 3 != 2 || t and 7 != 2) { feed.skip(t and 7); continue }
             val ent = feed.sub()
-            var id = ""; var trip = ""; var route = ""; var label = ""; var lat = 0.0; var lon = 0.0; var ts = 0L
+            var id = ""; var trip = ""; var route = ""; var label = ""; var lat = 0.0; var lon = 0.0; var ts = 0L; var brg = -1.0; var spd = -1.0
             while (ent.more()) {
                 val et = ent.varint().toInt()
                 when {
@@ -11506,7 +11510,7 @@ class MainActivity : Activity() {
                             val vt = v.varint().toInt()
                             when {
                                 vt ushr 3 == 1 && vt and 7 == 2 -> { val tr = v.sub(); while (tr.more()) { val x = tr.varint().toInt(); when { x ushr 3 == 1 && x and 7 == 2 -> trip = tr.str(); x ushr 3 == 5 && x and 7 == 2 -> route = tr.str(); else -> tr.skip(x and 7) } } }
-                                vt ushr 3 == 2 && vt and 7 == 2 -> { val ps = v.sub(); while (ps.more()) { val x = ps.varint().toInt(); when { x ushr 3 == 1 && x and 7 == 5 -> lat = ps.f32().toDouble(); x ushr 3 == 2 && x and 7 == 5 -> lon = ps.f32().toDouble(); else -> ps.skip(x and 7) } } }
+                                vt ushr 3 == 2 && vt and 7 == 2 -> { val ps = v.sub(); while (ps.more()) { val x = ps.varint().toInt(); when { x ushr 3 == 1 && x and 7 == 5 -> lat = ps.f32().toDouble(); x ushr 3 == 2 && x and 7 == 5 -> lon = ps.f32().toDouble(); x ushr 3 == 3 && x and 7 == 5 -> brg = ps.f32().toDouble(); x ushr 3 == 5 && x and 7 == 5 -> spd = ps.f32().toDouble() * 3.6; else -> ps.skip(x and 7) } } }
                                 vt ushr 3 == 8 && vt and 7 == 2 -> { val vd = v.sub(); while (vd.more()) { val x = vd.varint().toInt(); when { x ushr 3 == 2 && x and 7 == 2 -> label = vd.str(); else -> vd.skip(x and 7) } } }
                                 vt ushr 3 == 5 && vt and 7 == 0 -> ts = v.varint()
                                 else -> v.skip(vt and 7)
@@ -11516,7 +11520,7 @@ class MainActivity : Activity() {
                     else -> ent.skip(et and 7)
                 }
             }
-            if (lat != 0.0 && lon != 0.0) out.add(OvVehicle(id, trip, route, label, lat, lon, ts))
+            if (lat != 0.0 && lon != 0.0) out.add(OvVehicle(id, trip, route, label, lat, lon, ts, spd, brg))
         }
         ovVehCache = System.currentTimeMillis() to out
         return out
@@ -11543,7 +11547,8 @@ class MainActivity : Activity() {
             val t = arr.optJSONObject(i) ?: return@mapNotNull null
             val nr = t.optString("treinNummer").ifEmpty { t.optString("ritId") }
             val lat = t.optDouble("lat", 0.0); val lng = t.optDouble("lng", 0.0)
-            if (lat == 0.0) null else OvVehicle("ns:$nr", t.optString("ritId", nr), t.optString("type"), listOf(t.optString("type"), nr).filter { it.isNotEmpty() }.joinToString(" "), lat, lng, 0L)
+            if (lat == 0.0) null else OvVehicle("ns:$nr", t.optString("ritId", nr), t.optString("type"), listOf(t.optString("type"), nr).filter { it.isNotEmpty() }.joinToString(" "), lat, lng, 0L,
+                t.optDouble("snelheid", -1.0), t.optDouble("richting", -1.0))
         }
     }
 
@@ -11569,7 +11574,7 @@ var map=L.map('m',{zoomControl:false}).setView([52.2,5.3],12);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);
 var stopsL=L.layerGroup().addTo(map),vehL=L.layerGroup().addTo(map),meL=L.layerGroup().addTo(map),fitted=false;
 function setStops(a){stopsL.clearLayers();var pts=[];a.forEach(function(s){pts.push([s.lat,s.lon]);L.circleMarker([s.lat,s.lon],{radius:s.mine?8:4,color:s.mine?'#FFD54F':(s.passed?'#777':'#4FC3F7'),weight:2,fillOpacity:1,fillColor:s.mine?'#FFD54F':'#1e1e1e'}).bindTooltip(s.name).addTo(stopsL);});if(pts.length>1)L.polyline(pts,{color:'#4FC3F7',weight:3,opacity:.6}).addTo(stopsL);if(pts.length&&!fitted){map.fitBounds(pts,{padding:[24,24]});fitted=true;}}
-function setVehicles(a,follow){vehL.clearLayers();a.forEach(function(v){L.marker([v.lat,v.lon],{icon:L.divIcon({className:'',html:'<div class="lbl" style="background:'+v.color+'">'+v.label+'</div>',iconSize:null,iconAnchor:[14,10]})}).bindPopup(v.info||v.label).addTo(vehL);});if(follow&&a.length)map.panTo([a[0].lat,a[0].lon]);}
+function setVehicles(a,follow){vehL.clearLayers();a.forEach(function(v){var big=v.big?1:0;var sz=big?40:22;var arrow=(v.heading>=0)?'<div style="position:absolute;left:0;top:0;width:'+sz+'px;height:'+sz+'px;transform:rotate('+v.heading+'deg)"><div style="margin:-9px auto 0;width:0;height:0;border-left:7px solid transparent;border-right:7px solid transparent;border-bottom:11px solid '+v.color+'"></div></div>':'';var dot='<div style="position:relative;width:'+sz+'px;height:'+sz+'px">'+arrow+'<div style="width:'+sz+'px;height:'+sz+'px;border-radius:50%;background:'+v.color+';border:3px solid '+(big?'#FFC917':'#fff')+';box-sizing:border-box;box-shadow:0 0 0 '+(big?'6px rgba(255,201,23,.35)':'0')+',0 2px 6px #000"></div></div>';var lab='<div class="lbl" style="background:'+v.color+';margin-left:4px">'+v.label+(v.speed?'<br><span style="font-size:'+(big?14:11)+'px">'+v.speed+'</span>':'')+'</div>';L.marker([v.lat,v.lon],{zIndexOffset:big?1000:0,icon:L.divIcon({className:'',html:'<div style="display:flex;align-items:center">'+dot+lab+'</div>',iconSize:null,iconAnchor:[sz/2,sz/2]})}).bindPopup(v.info||v.label).addTo(vehL);});if(follow&&a.length)map.panTo([a[0].lat,a[0].lon]);}
 function setMe(lat,lon,zoom){meL.clearLayers();L.circleMarker([lat,lon],{radius:8,color:'#fff',weight:3,fillColor:'#2196F3',fillOpacity:1}).addTo(meL);if(zoom)map.setView([lat,lon],zoom);}
 </script></body></html>"""
         wv.loadDataWithBaseURL("https://thuisbasis.app/", html, "text/html", "utf-8", null)
@@ -11577,9 +11582,12 @@ function setMe(lat,lon,zoom){meL.clearLayers();L.circleMarker([lat,lon],{radius:
         return wv to run
     }
     private fun ovEsc(x: String) = x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    private fun ovVehJson(list: List<OvVehicle>, color: (OvVehicle) -> String, label: (OvVehicle) -> String): String =
+    private fun ovSpeed(v: OvVehicle) = if (v.speedKmh >= 0) "${v.speedKmh.roundToIntSafe()} km/u" else ""
+    private fun Double.roundToIntSafe() = if (isNaN()) 0 else Math.round(this).toInt()
+    private fun ovVehJson(list: List<OvVehicle>, color: (OvVehicle) -> String, label: (OvVehicle) -> String, big: Boolean = false): String =
         JSONArray(list.map { v -> JSONObject().put("lat", v.lat).put("lon", v.lon).put("label", ovEsc(label(v))).put("color", color(v))
-            .put("info", ovEsc(listOf(label(v), v.id).filter { it.isNotEmpty() }.distinct().joinToString(" · "))) }).toString()
+            .put("speed", ovSpeed(v)).put("heading", if (v.heading >= 0) v.heading else -1.0).put("big", big)
+            .put("info", ovEsc(listOf(label(v), ovSpeed(v), v.id).filter { it.isNotEmpty() }.distinct().joinToString(" · "))) }).toString()
 
     /** OV-radar: alle bussen, trams, metro's en treinen rond je locatie, live. Alleen zolang hij open staat. */
     private fun showOvRadar() {
