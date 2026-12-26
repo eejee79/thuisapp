@@ -10539,6 +10539,9 @@ class MainActivity : Activity() {
     private fun ovModeLogo(mode: String): Int? = when (mode.lowercase()) {
         "fasttrain", "train", "sprinter", "intercity", "rail" -> R.drawable.logo_ns
         "bus" -> R.drawable.ic_bus_badge
+        "tram" -> R.drawable.ic_tram_badge
+        "subway", "metro" -> R.drawable.ic_metro_badge
+        "ferry", "boat" -> R.drawable.ic_ferry_badge
         else -> null
     }
     /** Lijnlabel met logo ervoor (trein/bus), of het symbool voor tram, metro, veer. */
@@ -10553,7 +10556,7 @@ class MainActivity : Activity() {
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(logo); clipToOutline = true
                 background = GradientDrawable().apply { cornerRadius = dp(5).toFloat(); setColor(Color.TRANSPARENT) }
-                contentDescription = if (logo == R.drawable.logo_ns) "Trein" else "Bus"
+                contentDescription = when (logo) { R.drawable.logo_ns -> "Trein"; R.drawable.ic_tram_badge -> "Tram"; R.drawable.ic_metro_badge -> "Metro"; R.drawable.ic_ferry_badge -> "Veerboot"; else -> "Bus" }
             }, LinearLayout.LayoutParams(sz, sz).apply { if (line.isNotEmpty()) marginEnd = dp(6) })
             if (line.isNotEmpty()) addView(TextView(this@MainActivity).apply {
                 text = line; textSize = if (big) 16f else 13f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
