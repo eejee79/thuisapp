@@ -11246,7 +11246,7 @@ class MainActivity : Activity() {
                         if (provider == null || android.os.Build.VERSION.SDK_INT < 30) { cb(lastKnown()); return }
                         var done = false
                         val cancel = android.os.CancellationSignal()
-                        handler.postDelayed({ if (!done) { done = true; cancel.cancel(); cb(lastKnown()) } }, 8_000)
+                        this@MainActivity.handler.postDelayed({ if (!done) { done = true; cancel.cancel(); cb(lastKnown()) } }, 8_000)
                         runCatching {
                             lm.getCurrentLocation(provider, cancel, mainExecutor) { l -> if (!done) { done = true; cb(l ?: lastKnown()) } }
                         }.onFailure { if (!done) { done = true; cb(lastKnown()) } }
