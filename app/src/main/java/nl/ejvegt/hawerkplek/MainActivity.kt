@@ -11139,7 +11139,8 @@ class MainActivity : Activity() {
             val trackChanged = d.optString("actualTrack").isNotEmpty() && d.optString("plannedTrack").isNotEmpty() && d.optString("actualTrack") != d.optString("plannedTrack")
             val msgs = d.optJSONArray("messages")
             val note = (0 until (msgs?.length() ?: 0)).joinToString(" · ") { msgs!!.getJSONObject(it).optString("message") }
-            OvPass(cat, d.optString("direction"), "TRAIN", nsTime(d.optString("plannedDateTime")), nsTime(d.optString("actualDateTime")),
+            val number = prod?.optString("number")?.takeIf { it.isNotEmpty() } ?: d.optString("name").filter { it.isDigit() }
+            OvPass(listOf(cat, number).filter { it.isNotEmpty() }.joinToString(" "), d.optString("direction"), "TRAIN", nsTime(d.optString("plannedDateTime")), nsTime(d.optString("actualDateTime")),
                 if (d.optBoolean("cancelled")) "CANCEL" else d.optString("departureStatus"), prod?.optString("operatorName") ?: "NS",
                 "ns:" + (prod?.optString("number") ?: d.optString("name").filter { it.isDigit() }), code,
                 if (track.isEmpty()) "" else (if (trackChanged) "spoor $track (gewijzigd)" else "spoor $track"), note)
