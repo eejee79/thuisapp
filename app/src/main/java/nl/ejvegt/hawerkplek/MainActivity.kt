@@ -10793,6 +10793,48 @@ class MainActivity : Activity() {
         ovTabStop = buildOv(c, 0)
     }
 
+    /** Huidige locatie (vers, max. 8 s; anders laatst bekend). Vraagt zo nodig toestemming en geeft dan null. */
+    private fun ovLocate(cb: (android.location.Location?) -> Unit) {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION), REQ_LOCATION)
+            Toast.makeText(this, "Geef toegang tot je locatie en tik nog eens", Toast.LENGTH_SHORT).show()
+            cb(null); return
+        }
+        val lm = getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+        fun lastKnown() = listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.PASSIVE_PROVIDER)
+            .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }.maxByOrNull { it.time }
+        val provider = listOf(android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.GPS_PROVIDER).firstOrNull { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+        if (provider == null || android.os.Build.VERSION.SDK_INT < 30) { cb(lastKnown()); return }
+        var done = false
+        val cancel = android.os.CancellationSignal()
+        handler.postDelayed({ if (!done) { done = true; cancel.cancel(); cb(lastKnown()) } }, 8_000)
+        runCatching { lm.getCurrentLocation(provider, cancel, mainExecutor) { l -> if (!done) { done = true; cb(l ?: lastKnown()) } } }
+            .onFailure { if (!done) { done = true; cb(lastKnown()) } }
+    }
+
+    /**
+     * Een 9292-plek bij een coördinaat: adres opzoeken bij PDOK (kadaster), dat adres bij 9292 zoeken en de
+     * dichtstbijzijnde treffer nemen (9292 zoekt niet op coördinaten).
+     */
+    private fun ovPlaceAt(lat: Double, lon: Double): OvLoc {
+        val c = java.net.URL("https://api.pdok.nl/bzk/locatieserver/search/v3_1/reverse?lat=$lat&lon=$lon&rows=3&type=adres")
+            .openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 8_000; c.readTimeout = 10_000
+        val docs = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONObject("response")?.optJSONArray("docs") ?: JSONArray()
+        val d0 = docs.optJSONObject(0) ?: throw IOException("Geen adres gevonden bij je locatie")
+        val street = d0.optString("straatnaam"); val nr = d0.optString("huis_nlt").ifEmpty { d0.optString("huisnummer") }
+        val town = d0.optString("woonplaatsnaam")
+        val queries = listOf("$street $nr $town", "$street $town", d0.optString("weergavenaam")).filter { it.isNotBlank() }.distinct()
+        for (q in queries) {
+            val hits = runCatching { ovLocations(q) }.getOrDefault(emptyList())
+            val best = hits.map { h -> val r = FloatArray(1); android.location.Location.distanceBetween(lat, lon, h.lat, h.lon, r); h to r[0] }
+                .filter { it.second < 600 }.minByOrNull { it.second }?.first
+            if (best != null) return best
+        }
+        throw IOException("9292 kent geen plek bij ${listOf(street, nr).joinToString(" ").trim()}, $town")
+    }
+
     private fun ovPlanTab(body: LinearLayout, seqNow: () -> Int) {
         val mySeq = seqNow()
         var from = OvLoc.from(runCatching { JSONObject(prefs().getString("ov_from", "")!!) }.getOrNull())
@@ -10845,7 +10887,33 @@ class MainActivity : Activity() {
         }
         val (fromIn, fromSugg) = field("Van: station, halte of adres", from) { from = it; prefs().edit().putString("ov_from", it.store().toString()).apply() }
         val (toIn, toSugg) = field("Naar: station, halte of adres", to) { to = it; prefs().edit().putString("ov_to", it.store().toString()).apply() }
-        body.addView(fromIn); body.addView(fromSugg)
+        val fromRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fromRow.addView(fromIn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        fromRow.addView(TextView(this).apply {
+            text = "📍"; textSize = 20f; gravity = Gravity.CENTER; contentDescription = "Huidige locatie als vertrekpunt"
+            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() }
+            isClickable = true
+            setOnClickListener {
+                fromIn.hint = "Locatie bepalen…"; fromIn.setText("")
+                ovLocate { loc ->
+                    if (loc == null) { fromIn.hint = "Van: station, halte of adres"; return@ovLocate }
+                    fromIn.hint = "Adres zoeken…"
+                    thread {
+                        val r = runCatching { ovPlaceAt(loc.latitude, loc.longitude) }
+                        runOnUiThread {
+                            if (mySeq != seqNow()) return@runOnUiThread
+                            fromIn.hint = "Van: station, halte of adres"
+                            val l = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, r.exceptionOrNull()?.message ?: "Mislukt", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                            val here = OvLoc(l.id, l.label, l.lat, l.lon, "Huidige locatie")
+                            from = here
+                            prefs().edit().putString("ov_from", here.store().toString()).apply()
+                            fromIn.setText("📍 ${l.label}"); fromIn.clearFocus(); fromSugg.removeAllViews()
+                        }
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        body.addView(fromRow); body.addView(fromSugg)
         body.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
             addView(ovText("⇅  omdraaien", 13f, 0xFF4FC3F7.toInt(), true).apply {
