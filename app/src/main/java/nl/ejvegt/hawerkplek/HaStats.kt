@@ -70,6 +70,7 @@ class HaStats(private val baseUrl: String, private val token: String) {
         try {
             var last: JSONObject? = null
             var sentThen = then == null
+            var thenDone = then == null       // pas events na het antwoord op het verzoek tellen (geen oude stand)
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
                 val m = inbox.poll(deadline - System.currentTimeMillis(), TimeUnit.MILLISECONDS) ?: break
@@ -82,11 +83,12 @@ class HaStats(private val baseUrl: String, private val token: String) {
                     "result" -> {
                         if (!o.optBoolean("success")) throw IOException(o.optJSONObject("error")?.optString("message") ?: "opvragen mislukt")
                         if (o.optInt("id") == 1 && !sentThen) { sentThen = true; socket.send(JSONObject(then!!.toString()).put("id", 2).toString()) }
+                        else if (o.optInt("id") == 2) thenDone = true
                     }
                     "event" -> {
                         val ev = o.optJSONObject("event") ?: continue
                         last = ev
-                        if (sentThen && until(ev)) return ev
+                        if (thenDone && until(ev)) return ev
                     }
                 }
             }

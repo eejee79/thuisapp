@@ -11264,7 +11264,8 @@ class MainActivity : Activity() {
             if (tm != "now" && dy != null) route.put("weekdays", JSONArray().put(dy))
             fun matches(r: JSONObject) = r.optString("name") == "Thuisbasis planner" &&
                 r.optJSONObject("to")?.optString("label") == b.label && r.optJSONObject("from")?.optString("label") == a.label &&
-                (tm == "now" || (r.optJSONObject("timing")?.optString("mode") == tm && t != null && r.optJSONObject("timing")?.optString("target")?.contains("T$t:") == true))
+                (if (tm == "now") r.optJSONObject("timing")?.optString("mode") == "now"
+                 else r.optJSONObject("timing")?.optString("mode") == tm && t != null && r.optJSONObject("timing")?.optString("target")?.contains("T$t:") == true)
             // Opslaan en meteen luisteren: de koppeling plant direct en stuurt het resultaat via het abonnement
             val ev = haStats().subscribeUntil(JSONObject().put("type", "ov_9292/subscribe"),
                 JSONObject().put("type", "ov_9292/save_route").put("route", route), 25_000) { e ->
