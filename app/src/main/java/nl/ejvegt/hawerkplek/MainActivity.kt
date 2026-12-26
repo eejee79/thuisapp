@@ -11057,7 +11057,7 @@ class MainActivity : Activity() {
                             val late = if (planned != null && expected != null) java.time.Duration.between(planned, expected).toMinutes() else 0L
                             val passed = i <= lastPassed && status != "ARRIVED"
                             val here = x.optString("TimingPointName") == fromStop
-                            body.addView(LinearLayout(this).apply {
+                            body.addView(LinearLayout(this@MainActivity).apply {
                                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                                 setPadding(dp(6), dp(7), dp(6), dp(7))
                                 if (here) background = GradientDrawable().apply { setColor(0xFF3A2430.toInt()); cornerRadius = dp(10).toFloat() }
@@ -11226,7 +11226,7 @@ class MainActivity : Activity() {
                     list.addView(stopRow(s, true) { showStop(s) })
                 }
             }
-            list.addView(ovText("📍  Haltes in de buurt", 15f, 0xFF4FC3F7.toInt(), true).apply {
+            val nearBtn = ovText("📍  Haltes in de buurt", 15f, 0xFF4FC3F7.toInt(), true).apply {
                 setPadding(dp(4), dp(10), 0, dp(10)); isClickable = true
                 setOnClickListener {
                     if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -11272,7 +11272,11 @@ class MainActivity : Activity() {
                     }
                     }
                 }
-            })
+            }
+            list.addView(nearBtn)
+            // Haltes in de buurt meteen tonen (als locatie al mag)
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED) nearBtn.performClick()
             list.addView(ovText("Typ een haltenaam om te zoeken. Tik op ☆ bij een halte om hem hier te bewaren.", 12f, 0xFF777777.toInt()).apply { setPadding(dp(4), dp(4), 0, 0) })
         }
         val search = Runnable {
