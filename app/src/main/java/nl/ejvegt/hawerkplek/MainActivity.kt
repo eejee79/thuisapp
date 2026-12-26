@@ -152,6 +152,7 @@ class MainActivity : Activity() {
         const val TAB_MEDIA = 4
         const val TAB_NET = 5
         const val TAB_CAM = 6
+        const val TAB_OV = 7
 
         /** Multimedia: Google TV-box (Android TV Remote-integratie). */
         const val MEDIA_REMOTE = "remote.googletv_box"
@@ -740,6 +741,7 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         buildNetTab()
         buildCamTab()
+        buildOvTab()
         if (isTablet) applyTabletLayout()
 
         haPanel = findViewById(R.id.haPanel)
@@ -821,7 +823,6 @@ class MainActivity : Activity() {
         tabHa.setOnClickListener { selectTab(0) }
         tabPve.setOnClickListener { selectTab(1) }
         tabFritz.setOnClickListener { selectTab(2) }
-        setupOnderweg()
         tabDash.setOnClickListener { selectTab(TAB_DASH) }
         tabMedia.setOnClickListener { selectTab(TAB_MEDIA) }
         findViewById<Button>(R.id.settingsButton).setOnClickListener { showSettings(true) }
@@ -2815,8 +2816,8 @@ class MainActivity : Activity() {
 
     // ---------- Welke tabbladen zichtbaar zijn ----------
     /** Volgorde zoals in de balk: (tab-nummer, naam). */
-    private fun tabOrder() = listOf(TAB_DASH to "Klimaat & energie", TAB_MEDIA to "Multimedia", 0 to "Lampen", 1 to "Proxmox", 2 to "Škoda", TAB_NET to "Netwerk", TAB_CAM to "Camera's")
-    private fun tabView(t: Int): View = when (t) { 0 -> tabHa; 1 -> tabPve; 2 -> tabFritz; TAB_DASH -> tabDash; TAB_NET -> tabNet; TAB_CAM -> tabCam; else -> tabMedia }
+    private fun tabOrder() = listOf(TAB_DASH to "Klimaat & energie", TAB_MEDIA to "Multimedia", 0 to "Lampen", 1 to "Proxmox", 2 to "Škoda", TAB_NET to "Netwerk", TAB_CAM to "Camera's", TAB_OV to "OV")
+    private fun tabView(t: Int): View = when (t) { 0 -> tabHa; 1 -> tabPve; 2 -> tabFritz; TAB_DASH -> tabDash; TAB_NET -> tabNet; TAB_CAM -> tabCam; TAB_OV -> tabOv; else -> tabMedia }
     private fun hiddenTabs(): Set<Int> = prefs().getString("hidden_tabs", "")!!.split(',').mapNotNull { it.toIntOrNull() }.toSet()
     private fun visibleTabs(): List<Int> = tabOrder().map { it.first }.filter { it !in hiddenTabs() }.ifEmpty { listOf(TAB_DASH) }
 
@@ -2861,11 +2862,11 @@ class MainActivity : Activity() {
 
     private fun selectTab(tab: Int) {
         if (tab != TAB_CAM) stopAllCamPlayers()   // ander tabblad: geen camerageluid meer
-        if (tab != 2) { ovTabStop?.invoke(); ovTabStop = null }
+        if (tab != TAB_OV) { ovTabStop?.invoke(); ovTabStop = null }
         currentTab = tab
         settingsPanel.visibility = View.GONE
-        val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel, camPanel)
-        val tabs = listOf(tabHa, tabPve, tabFritz, tabDash, tabMedia, tabNet, tabCam)
+        val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel, camPanel, ovPanel)
+        val tabs = listOf(tabHa, tabPve, tabFritz, tabDash, tabMedia, tabNet, tabCam, tabOv)
         panels.forEachIndexed { i, p -> p.visibility = if (i == tab) View.VISIBLE else View.GONE }
         tabs.forEachIndexed { i, t ->
             t.alpha = if (i == tab) 1f else 0.35f
@@ -2883,7 +2884,8 @@ class MainActivity : Activity() {
             TAB_MEDIA -> refreshMedia()
             TAB_NET -> refreshNet(force)
             TAB_CAM -> refreshCams(force)
-            else -> if (onderwegMode() == "ov") ensureOvTab() else refreshCar()
+            TAB_OV -> ensureOvTab()
+            else -> refreshCar()
         }
     }
 
@@ -10723,58 +10725,37 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
-    // ================= Tabblad Onderweg: OV | Auto (Škoda) =================
+    // ================= Tabblad OV =================
     private var ovTabContainer: LinearLayout? = null
     private var ovTabStop: (() -> Unit)? = null
-    private var carViews: List<View> = emptyList()
-    private fun onderwegMode() = prefs().getString("onderweg_mode", "ov") ?: "ov"
+    private lateinit var ovPanel: View
+    private lateinit var tabOv: View
 
-    /** Het Škoda-tabblad wordt Onderweg: bovenin OV | Auto (OV standaard, links). */
-    private fun setupOnderweg() {
-        val col = (fritzPanel as? ViewGroup)?.getChildAt(0) as? LinearLayout ?: return
-        (col.getChildAt(0) as? TextView)?.text = "Onderweg"
-        carViews = (1 until col.childCount).map { col.getChildAt(it) }
-        val seg = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(22).toFloat() }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) }
+    /** Eigen tabblad OV in de balk onderin (zelfde opbouw als Camera's). */
+    private fun buildOvTab() {
+        val bar = findViewById<View>(R.id.tabHa).parent as LinearLayout
+        bar.addView(View(this).apply { setBackgroundColor(0xFF333333.toInt()) }, LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT))
+        tabOv = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            isClickable = true; isFocusable = true
+            addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.ic_ov); contentDescription = "OV" },
+                LinearLayout.LayoutParams(dp(30), dp(30)))
+            addView(TextView(this@MainActivity).apply { text = "OV"; textSize = 11f; setTextColor(Color.WHITE); setPadding(0, dp(2), 0, 0); gravity = Gravity.CENTER },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setOnClickListener { selectTab(TAB_OV) }
         }
-        val opts = listOf("ov" to "OV", "auto" to "Auto")
-        val btns = opts.map { (k, l) ->
-            k to TextView(this).apply {
-                text = l; textSize = 15f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-                setPadding(0, dp(10), 0, dp(10)); isClickable = true
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-        }
+        bar.addView(tabOv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        val content = findViewById<View>(R.id.settingsButton).parent as ViewGroup
+        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
+        inner.addView(TextView(this).apply {
+            text = "OV"; textSize = 28f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); setPadding(0, dp(8), 0, dp(12))
+        })
         val ov = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        inner.addView(ov)
         ovTabContainer = ov
-        fun apply() {
-            val m = onderwegMode()
-            btns.forEach { (k, b) ->
-                b.setTextColor(if (k == m) Color.WHITE else 0xFFAAAAAA.toInt())
-                b.background = if (k == m) GradientDrawable().apply { setColor(0xFF7A1F3D.toInt()); cornerRadius = dp(18).toFloat() } else null
-            }
-            carViews.forEach { it.visibility = if (m == "auto") View.VISIBLE else View.GONE }
-            ov.visibility = if (m == "ov") View.VISIBLE else View.GONE
-        }
-        btns.forEach { (k, b) ->
-            b.setOnClickListener {
-                prefs().edit().putString("onderweg_mode", k).apply(); apply()
-                if (k == "ov") ensureOvTab() else { ovTabStop?.invoke(); ovTabStop = null; refreshCar() }
-            }
-            seg.addView(b)
-        }
-        col.addView(seg, 1)
-        col.addView(ov, 2)
-        apply()
-        // Tabknop onderin: Onderweg met speld
-        (tabFritz as? ViewGroup)?.let { t ->
-            for (k in 0 until t.childCount) when (val c = t.getChildAt(k)) {
-                is ImageView -> { c.setImageResource(R.drawable.ic_onderweg); c.contentDescription = "Onderweg"; c.layoutParams = c.layoutParams.apply { width = dp(26); height = dp(26) } }
-                is TextView -> c.text = "Onderweg"
-            }
-        }
+        ovPanel = ScrollView(this).apply { visibility = View.GONE; addView(inner) }
+        content.addView(ovPanel, content.indexOfChild(findViewById(R.id.settingsButton)),
+            android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
 
     /** OV in het tabblad opbouwen (eenmalig zolang het tabblad open is). */
