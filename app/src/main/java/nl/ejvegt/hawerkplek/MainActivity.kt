@@ -10978,9 +10978,47 @@ class MainActivity : Activity() {
     }
     @Volatile private var ovStopsSource = ""
 
+    /**
+     * Haltes rond een punt uit OpenStreetMap (Overpass). Nederlandse haltes hebben daar ref:IFOPT = NL:Q:<code>;
+     * dat nummer is de haltecode (TPC) waarmee OVapi de vertrektijden geeft. Per naam samengevoegd (beide richtingen).
+     */
+    private fun ovNearby(lat: Double, lon: Double, radius: Int = 700): List<Pair<OvStop, Float>> {
+        val q = "[out:json][timeout:20];(" +
+            "node(around:$radius,$lat,$lon)[highway=bus_stop];" +
+            "node(around:$radius,$lat,$lon)[public_transport=platform];" +
+            "node(around:$radius,$lat,$lon)[railway=tram_stop];" +
+            "node(around:$radius,$lat,$lon)[public_transport=stop_position];" +
+            ");out tags center;"
+        val c = java.net.URL("https://overpass-api.de/api/interpreter").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 10_000; c.readTimeout = 30_000; c.requestMethod = "POST"; c.doOutput = true
+        c.setRequestProperty("User-Agent", "Thuisbasis (prive Android-app)")
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        c.outputStream.use { it.write(("data=" + java.net.URLEncoder.encode(q, "UTF-8")).toByteArray()) }
+        if (c.responseCode !in 200..299) throw IOException("OpenStreetMap gaf ${c.responseCode}")
+        val els = JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optJSONArray("elements") ?: JSONArray()
+        class E(val name: String, val town: String, val codes: List<String>, val lat: Double, val lon: Double)
+        val list = ArrayList<E>()
+        for (i in 0 until els.length()) {
+            val e = els.getJSONObject(i)
+            val t = e.optJSONObject("tags") ?: continue
+            val name = t.optString("name")
+            if (name.isEmpty()) continue
+            val codes = (t.optString("ref:IFOPT") + ";" + t.optString("ref:IFOPT:quay")).split(';', ',')
+                .map { it.trim() }.filter { it.startsWith("NL:Q:") }.map { it.removePrefix("NL:Q:") }.filter { it.isNotEmpty() }
+            list.add(E(name, t.optString("addr:city"), codes, e.optDouble("lat"), e.optDouble("lon")))
+        }
+        return list.groupBy { it.name.lowercase(NL) }.map { (_, g) ->
+            val la = g.map { it.lat }.average(); val lo = g.map { it.lon }.average()
+            val d = FloatArray(1); android.location.Location.distanceBetween(lat, lon, la, lo, d)
+            val codes = g.flatMap { it.codes }.distinct()
+            OvStop(codes.firstOrNull() ?: "", g.first().name, g.firstOrNull { it.town.isNotEmpty() }?.town ?: "", la, lo, codes) to d[0]
+        }.filter { it.first.codes.isNotEmpty() }.sortedBy { it.second }.take(15)
+    }
+
     /** TPC's van een halte; bij een oude favoriet (alleen naam) opzoeken in de lijst. */
     private fun ovCodesFor(s: OvStop): List<String> =
-        ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
+        if (s.codes.any { c -> c.isNotEmpty() && c.all { it.isDigit() } }) s.codes
+        else ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
 
     private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String)
 
@@ -11143,9 +11181,7 @@ class MainActivity : Activity() {
                     label.text = "📍  Haltes zoeken…"
                     thread {
                         val r = runCatching {
-                            ovStops().map { s ->
-                                val d = FloatArray(1); android.location.Location.distanceBetween(loc.latitude, loc.longitude, s.lat, s.lon, d); s to d[0]
-                            }.sortedBy { it.second }.take(12)
+                            ovNearby(loc.latitude, loc.longitude).ifEmpty { ovNearby(loc.latitude, loc.longitude, 1500) }
                         }
                         runOnUiThread {
                             if (mySeq != seqNow()) return@runOnUiThread
@@ -11153,10 +11189,10 @@ class MainActivity : Activity() {
                             val near = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                             (list.findViewWithTag<View>("ov_near"))?.let { list.removeView(it) }
                             val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; tag = "ov_near" }
-                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, "${s.town} · ${d.toInt()} m", s.lat, s.lon, s.codes), false) { showStop(s) }) }
+                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, listOf(s.town, "${d.toInt()} m").filter { it.isNotEmpty() }.joinToString(" · "), s.lat, s.lon, s.codes), false) { showStop(s) }) }
                             if (near.isEmpty()) box.addView(ovText("Geen haltes gevonden.", 13f, 0xFFFF8A80.toInt()))
-                            box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud · %d haltes geladen (%s)", loc.accuracy.toInt(),
-                                (System.currentTimeMillis() - loc.time) / 60_000, ovStopsCache?.size ?: 0, ovStopsSource), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
+                            box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud · haltes uit OpenStreetMap", loc.accuracy.toInt(),
+                                (System.currentTimeMillis() - loc.time) / 60_000), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
                             list.addView(box, list.indexOfChild(label) + 1)
                         }
                     }
