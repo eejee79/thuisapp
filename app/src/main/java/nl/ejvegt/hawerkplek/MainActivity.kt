@@ -821,6 +821,7 @@ class MainActivity : Activity() {
         tabHa.setOnClickListener { selectTab(0) }
         tabPve.setOnClickListener { selectTab(1) }
         tabFritz.setOnClickListener { selectTab(2) }
+        setupOnderweg()
         tabDash.setOnClickListener { selectTab(TAB_DASH) }
         tabMedia.setOnClickListener { selectTab(TAB_MEDIA) }
         findViewById<Button>(R.id.settingsButton).setOnClickListener { showSettings(true) }
@@ -2860,6 +2861,7 @@ class MainActivity : Activity() {
 
     private fun selectTab(tab: Int) {
         if (tab != TAB_CAM) stopAllCamPlayers()   // ander tabblad: geen camerageluid meer
+        if (tab != 2) { ovTabStop?.invoke(); ovTabStop = null }
         currentTab = tab
         settingsPanel.visibility = View.GONE
         val panels = listOf(haPanel, pvePanel, fritzPanel, dashPanel, mediaPanel, netPanel, camPanel)
@@ -2881,7 +2883,7 @@ class MainActivity : Activity() {
             TAB_MEDIA -> refreshMedia()
             TAB_NET -> refreshNet(force)
             TAB_CAM -> refreshCams(force)
-            else -> refreshCar()
+            else -> if (onderwegMode() == "ov") ensureOvTab() else refreshCar()
         }
     }
 
@@ -7619,7 +7621,6 @@ class MainActivity : Activity() {
             "films" to { second -> searchTile(second) },
             "library" to { second -> libraryTile(second) },
             "downloads" to { second -> downloadsTile(second) },
-            "ov" to { second -> ovTile(second) },
         ) + MEDIA_APPS.filter { it.pkg != KODI_PKG && it.pkg != "com.netflix.ninja" }.map { app -> app.pkg to { second: Boolean -> appTile(app, second) } }
 
     private fun tileOrder(): List<String> {
@@ -10667,18 +10668,19 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Hoofdscherm: Plannen · Mijn routes · Vertrektijden. */
-    private fun showOv() {
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(12)) }
+    /**
+     * OV-scherm (Plannen · Mijn routes · Vertrektijden) in [into] opbouwen. [scrollHeight] > 0: met eigen ScrollView
+     * (blad); 0: zonder (in het tabblad Onderweg, dat zelf scrolt). Geeft een functie die timers stopt.
+     */
+    private fun buildOv(into: LinearLayout, scrollHeight: Int): () -> Unit {
+        into.removeAllViews()
         val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(10)) }
-        content.addView(tabs)
+        into.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(tabs) })
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply {
+        if (scrollHeight > 0) into.addView(ScrollView(this).apply {
             addView(body)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.74).toInt())
-        }
-        content.addView(scroll)
-        val dlg = sheetDialog(content)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight)
+        }) else into.addView(body)
         var seq = 0
         var stopTimer: (() -> Unit)? = null
         val names = listOf("plan" to "🧭 Plannen", "routes" to "⭐ Mijn routes", "dep" to "🚏 Vertrektijden")
@@ -10708,9 +10710,78 @@ class MainActivity : Activity() {
             }
         }
         chips.forEach { (k, c) -> c.setOnClickListener { show(k) }; tabs.addView(c) }
-        dlg.setOnDismissListener { stopTimer?.invoke(); seq++ }
-        dlg.show()
         show(cur)
+        return { stopTimer?.invoke(); stopTimer = null; seq++ }
+    }
+
+    /** OV als blad (los te openen). */
+    private fun showOv() {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(12)) }
+        val dlg = sheetDialog(content)
+        val stop = buildOv(content, (resources.displayMetrics.heightPixels * 0.74).toInt())
+        dlg.setOnDismissListener { stop() }
+        dlg.show()
+    }
+
+    // ================= Tabblad Onderweg: OV | Auto (Škoda) =================
+    private var ovTabContainer: LinearLayout? = null
+    private var ovTabStop: (() -> Unit)? = null
+    private var carViews: List<View> = emptyList()
+    private fun onderwegMode() = prefs().getString("onderweg_mode", "ov") ?: "ov"
+
+    /** Het Škoda-tabblad wordt Onderweg: bovenin OV | Auto (OV standaard, links). */
+    private fun setupOnderweg() {
+        val col = (fritzPanel as? ViewGroup)?.getChildAt(0) as? LinearLayout ?: return
+        (col.getChildAt(0) as? TextView)?.text = "Onderweg"
+        carViews = (1 until col.childCount).map { col.getChildAt(it) }
+        val seg = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = GradientDrawable().apply { setColor(0xFF1E1E1E.toInt()); cornerRadius = dp(22).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) }
+        }
+        val opts = listOf("ov" to "OV", "auto" to "Auto")
+        val btns = opts.map { (k, l) ->
+            k to TextView(this).apply {
+                text = l; textSize = 15f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(10)); isClickable = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        }
+        val ov = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        ovTabContainer = ov
+        fun apply() {
+            val m = onderwegMode()
+            btns.forEach { (k, b) ->
+                b.setTextColor(if (k == m) Color.WHITE else 0xFFAAAAAA.toInt())
+                b.background = if (k == m) GradientDrawable().apply { setColor(0xFF7A1F3D.toInt()); cornerRadius = dp(18).toFloat() } else null
+            }
+            carViews.forEach { it.visibility = if (m == "auto") View.VISIBLE else View.GONE }
+            ov.visibility = if (m == "ov") View.VISIBLE else View.GONE
+        }
+        btns.forEach { (k, b) ->
+            b.setOnClickListener {
+                prefs().edit().putString("onderweg_mode", k).apply(); apply()
+                if (k == "ov") ensureOvTab() else { ovTabStop?.invoke(); ovTabStop = null; refreshCar() }
+            }
+            seg.addView(b)
+        }
+        col.addView(seg, 1)
+        col.addView(ov, 2)
+        apply()
+        // Tabknop onderin: Onderweg met speld
+        (tabFritz as? ViewGroup)?.let { t ->
+            for (k in 0 until t.childCount) when (val c = t.getChildAt(k)) {
+                is ImageView -> { c.setImageResource(R.drawable.ic_onderweg); c.contentDescription = "Onderweg"; c.layoutParams = c.layoutParams.apply { width = dp(26); height = dp(26) } }
+                is TextView -> c.text = "Onderweg"
+            }
+        }
+    }
+
+    /** OV in het tabblad opbouwen (eenmalig zolang het tabblad open is). */
+    private fun ensureOvTab() {
+        val c = ovTabContainer ?: return
+        if (ovTabStop != null) return
+        ovTabStop = buildOv(c, 0)
     }
 
     private fun ovPlanTab(body: LinearLayout, seqNow: () -> Int) {
