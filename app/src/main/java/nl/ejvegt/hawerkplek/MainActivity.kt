@@ -11038,6 +11038,7 @@ class MainActivity : Activity() {
                 if (!open) return
                 thread {
                     val r = runCatching {
+                        if (p.journey.startsWith("ns:")) return@runCatching nsRideStops(p.journey.removePrefix("ns:"))
                         val o = JSONObject(ovGet("/journey/" + Uri.encode(p.journey)))
                         val j = o.optJSONObject(p.journey) ?: o.keys().asSequence().firstOrNull()?.let { o.optJSONObject(it) } ?: JSONObject()
                         val st = j.optJSONObject("Stops") ?: JSONObject()
@@ -11087,12 +11088,113 @@ class MainActivity : Activity() {
         handler.post(tick)
     }
 
+    // ---------- NS (treinen): eigen sleutel van apiportal.ns.nl, alleen in de app op dit toestel ----------
+
+    private fun nsKey() = prefs().getString("ns_key", "")!!.trim()
+    private fun nsGet(path: String): JSONObject {
+        val k = nsKey()
+        if (k.isEmpty()) throw IOException("Geen NS-sleutel ingesteld")
+        val c = java.net.URL("https://gateway.apiportal.ns.nl$path").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 10_000; c.readTimeout = 20_000
+        c.setRequestProperty("Ocp-Apim-Subscription-Key", k)
+        c.setRequestProperty("Accept", "application/json")
+        val code = c.responseCode
+        if (code == 401 || code == 403) throw IOException("NS-sleutel klopt niet (fout $code)")
+        if (code !in 200..299) throw IOException("NS gaf fout $code")
+        return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+    }
+    private fun nsTime(x: String?): java.time.LocalDateTime? = runCatching {
+        java.time.OffsetDateTime.parse(x!!, java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ"))
+            .atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()
+    }.getOrNull() ?: runCatching { java.time.OffsetDateTime.parse(x!!).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime() }.getOrNull()
+
+    @Volatile private var nsStationsCache: List<OvStop>? = null
+    /** Alle NS-stations in Nederland (code, naam, ligging); een week bewaard. */
+    private fun nsStations(): List<OvStop> {
+        nsStationsCache?.let { return it }
+        val f = java.io.File(filesDir, "ns_stations.json")
+        val text = if (f.exists() && f.length() > 1000 && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
+            else nsGet("/reisinformatie-api/api/v2/stations").toString().also { f.writeText(it) }
+        val arr = JSONObject(text).optJSONArray("payload") ?: JSONArray()
+        val out = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            if (o.optString("land", "NL") != "NL") return@mapNotNull null
+            val code = o.optString("code").ifEmpty { return@mapNotNull null }
+            val name = o.optJSONObject("namen")?.optString("lang")?.takeIf { it.isNotEmpty() } ?: code
+            OvStop("ns:$code", name, "Station", o.optDouble("lat"), o.optDouble("lng"), listOf("ns:$code"))
+        }
+        nsStationsCache = out
+        return out
+    }
+
+    /** Vertrekkende treinen van een station. */
+    private fun nsDepartures(code: String): List<OvPass> {
+        val arr = nsGet("/reisinformatie-api/api/v2/departures?station=${Uri.encode(code)}&maxJourneys=40")
+            .optJSONObject("payload")?.optJSONArray("departures") ?: JSONArray()
+        return (0 until arr.length()).map { i ->
+            val d = arr.getJSONObject(i)
+            val prod = d.optJSONObject("product")
+            val cat = prod?.optString("shortCategoryName")?.takeIf { it.isNotEmpty() } ?: d.optString("trainCategory")
+            val track = d.optString("actualTrack").ifEmpty { d.optString("plannedTrack") }
+            val trackChanged = d.optString("actualTrack").isNotEmpty() && d.optString("plannedTrack").isNotEmpty() && d.optString("actualTrack") != d.optString("plannedTrack")
+            val msgs = d.optJSONArray("messages")
+            val note = (0 until (msgs?.length() ?: 0)).joinToString(" · ") { msgs!!.getJSONObject(it).optString("message") }
+            OvPass(cat, d.optString("direction"), "TRAIN", nsTime(d.optString("plannedDateTime")), nsTime(d.optString("actualDateTime")),
+                if (d.optBoolean("cancelled")) "CANCEL" else d.optString("departureStatus"), prod?.optString("operatorName") ?: "NS",
+                "ns:" + (prod?.optString("number") ?: d.optString("name").filter { it.isDigit() }), code,
+                if (track.isEmpty()) "" else (if (trackChanged) "spoor $track (gewijzigd)" else "spoor $track"), note)
+        }.filter { (it.expected ?: it.planned)?.isAfter(java.time.LocalDateTime.now().minusMinutes(1)) == true }
+    }
+
+    /** Haltes van een trein, omgezet naar dezelfde vorm als een OVapi-rit (zodat de ritweergave hetzelfde is). */
+    private fun nsRideStops(train: String): List<JSONObject> {
+        val stops = nsGet("/reisinformatie-api/api/v2/journey?train=${Uri.encode(train)}").optJSONObject("payload")?.optJSONArray("stops") ?: JSONArray()
+        val now = java.time.LocalDateTime.now()
+        val out = ArrayList<JSONObject>()
+        for (i in 0 until stops.length()) {
+            val st = stops.getJSONObject(i)
+            if (st.optString("status") == "PASSING") continue
+            val dep = st.optJSONArray("departures")?.optJSONObject(0)
+            val arr = st.optJSONArray("arrivals")?.optJSONObject(0)
+            val ev = dep ?: arr ?: continue
+            val planned = nsTime(ev.optString("plannedTime")); val actual = nsTime(ev.optString("actualTime")) ?: planned
+            val track = ev.optString("actualTrack").ifEmpty { ev.optString("plannedTrack") }
+            out.add(JSONObject()
+                .put("TimingPointName", st.optJSONObject("stop")?.optString("name") ?: "")
+                .put("TimingPointTown", if (track.isEmpty()) "" else "spoor $track")
+                .put("TargetDepartureTime", planned?.toString() ?: "")
+                .put("ExpectedDepartureTime", actual?.toString() ?: "")
+                .put("TripStopStatus", when { ev.optBoolean("cancelled") -> "CANCEL"; actual != null && actual.isBefore(now) -> "PASSED"; else -> "PLANNED" }))
+        }
+        return out
+    }
+
+    /** NS-sleutel invullen (blijft alleen in de app op dit toestel). */
+    private fun askNsKey(done: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        box.addView(ovText("Maak een gratis account op apiportal.ns.nl, vraag het product \"Ns-App\" aan en plak hier de Primary key.", 13f, 0xFFBBBBBB.toInt()))
+        val input = EditText(this).apply {
+            hint = "NS Primary key"; setHintTextColor(0xFF777777.toInt()); setTextColor(Color.WHITE); setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setText(nsKey())
+        }
+        box.addView(input)
+        SheetAlert(this).setTitle("NS-treinen").setView(box)
+            .setPositiveButton("Opslaan") { _, _ ->
+                prefs().edit().putString("ns_key", input.text.toString().trim()).apply()
+                nsStationsCache = null; java.io.File(filesDir, "ns_stations.json").delete()
+                done()
+            }
+            .setNegativeButton("Annuleren", null).show()
+    }
+
     /** TPC's van een halte; bij een oude favoriet (alleen naam) opzoeken in de lijst. */
     private fun ovCodesFor(s: OvStop): List<String> =
-        if (s.codes.any { c -> c.isNotEmpty() && c.all { it.isDigit() } }) s.codes
+        if (s.code.startsWith("ns:")) listOf(s.code)
+        else if (s.codes.any { c -> c.isNotEmpty() && c.all { it.isDigit() } }) s.codes
         else ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
 
-    private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String, val journey: String = "", val stopName: String = "")
+    private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String, val journey: String = "", val stopName: String = "", val track: String = "", val note: String = "")
 
     /** Vertrekken van een of meer haltepunten (TPC's). */
     private fun ovDepartures(codes: List<String>): List<OvPass> {
@@ -11141,7 +11243,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10)); isClickable = true
             background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-            addView(ovText((if (star) "★  " else "🚏  ") + s.name, 15f, Color.WHITE, true))
+            addView(ovText((if (star) "★  " else if (s.code.startsWith("ns:")) "🚆  " else "🚏  ") + s.name, 15f, Color.WHITE, true))
             if (s.town.isNotEmpty()) addView(ovText(s.town, 12f, 0xFF999999.toInt()))
             setOnClickListener { onClick() }
         }
@@ -11173,7 +11275,7 @@ class MainActivity : Activity() {
                 override fun run() {
                     if (stopped || mySeq != seqNow()) return
                     thread {
-                        val res = runCatching { ovDepartures(ovCodesFor(s)) }
+                        val res = runCatching { if (s.code.startsWith("ns:")) nsDepartures(s.code.removePrefix("ns:")) else ovDepartures(ovCodesFor(s)) }
                         runOnUiThread {
                             if (stopped || mySeq != seqNow() || rows.parent == null) return@runOnUiThread
                             rows.removeAllViews()
@@ -11198,14 +11300,16 @@ class MainActivity : Activity() {
                                             if (cancelled) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
                                         })
                                         addView(ovText(listOfNotNull(p.planned?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) },
-                                            if (late > 0) "+$late min" else null, if (cancelled) "vervalt" else null, p.operator.takeIf { it.isNotEmpty() }).joinToString(" · "),
-                                            12f, if (late > 0 || cancelled) 0xFFFF8A80.toInt() else 0xFF999999.toInt()))
+                                            if (late > 0) "+$late min" else null, if (cancelled) "vervalt" else null, p.track.takeIf { it.isNotEmpty() },
+                                            p.operator.takeIf { it.isNotEmpty() }).joinToString(" · "),
+                                            12f, if (late > 0 || cancelled || p.track.contains("gewijzigd")) 0xFFFF8A80.toInt() else 0xFF999999.toInt()))
+                                        if (p.note.isNotEmpty()) addView(ovText("⚠ ${p.note}", 12f, 0xFFFFB74D.toInt()))
                                     })
                                     addView(ovText(when { cancelled -> "–"; mins <= 0 -> "nu"; mins < 60 -> "$mins min"; else -> String.format(NL, "%02d:%02d", t!!.hour, t.minute) },
                                         16f, if (p.status == "DRIVING" || p.status == "ARRIVED") 0xFF69F0AE.toInt() else Color.WHITE, true))
                                 })
                             }
-                            rows.addView(ovText("🟢 = rijdt al (live) · ververst elke 30 s · bron: OVapi (bus, tram, metro, veer; geen treinen)", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+                            rows.addView(ovText(if (s.code.startsWith("ns:")) "Ververst elke 30 s · bron: NS · tik op een trein voor alle stations" else "🟢 = rijdt al (live) · ververst elke 30 s · bron: OVapi · tik op een rit voor alle haltes", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
                         }
                     }
                     handler.postDelayed(this, 30_000)
@@ -11259,7 +11363,12 @@ class MainActivity : Activity() {
                             var near = ovNearby(loc.latitude, loc.longitude, 700)
                             if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 1500)
                             if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 3000)
-                            near
+                            // Treinstations (NS) erbij: de 3 dichtstbijzijnde binnen 15 km, bovenaan
+                            val trains = if (nsKey().isEmpty()) emptyList() else runCatching {
+                                nsStations().map { st -> val d = FloatArray(1); android.location.Location.distanceBetween(loc.latitude, loc.longitude, st.lat, st.lon, d); st to d[0] }
+                                    .filter { it.second < 15_000 }.sortedBy { it.second }.take(3)
+                            }.getOrDefault(emptyList())
+                            trains + near
                         }
                         runOnUiThread {
                             if (mySeq != seqNow()) return@runOnUiThread
@@ -11267,7 +11376,7 @@ class MainActivity : Activity() {
                             val near = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                             (list.findViewWithTag<View>("ov_near"))?.let { list.removeView(it) }
                             val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; tag = "ov_near" }
-                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, listOf(s.town, "${d.toInt()} m").filter { it.isNotEmpty() }.joinToString(" · "), s.lat, s.lon, s.codes), false) { showStop(s) }) }
+                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, listOf(s.town, if (d >= 1000) String.format(NL, "%.1f km", d / 1000) else "${d.toInt()} m").filter { it.isNotEmpty() }.joinToString(" · "), s.lat, s.lon, s.codes), false) { showStop(s) }) }
                             if (near.isEmpty()) box.addView(ovText("Geen haltes gevonden.", 13f, 0xFFFF8A80.toInt()))
                             box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud · haltes uit OpenStreetMap", loc.accuracy.toInt(),
                                 (System.currentTimeMillis() - loc.time) / 60_000), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
@@ -11282,6 +11391,11 @@ class MainActivity : Activity() {
             if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
                 checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED) nearBtn.performClick()
             list.addView(ovText("Typ een haltenaam om te zoeken. Tik op ☆ bij een halte om hem hier te bewaren.", 12f, 0xFF777777.toInt()).apply { setPadding(dp(4), dp(4), 0, 0) })
+            list.addView(ovText(if (nsKey().isEmpty()) "🚆  Treinen toevoegen (NS-sleutel invullen)" else "🚆  NS-sleutel wijzigen", 13f,
+                if (nsKey().isEmpty()) 0xFF4FC3F7.toInt() else 0xFF777777.toInt(), nsKey().isEmpty()).apply {
+                setPadding(dp(4), dp(12), 0, dp(4)); isClickable = true
+                setOnClickListener { askNsKey { showHome() } }
+            })
         }
         val search = Runnable {
             val q = input.text.toString().trim()
@@ -11291,8 +11405,9 @@ class MainActivity : Activity() {
             thread {
                 val r = runCatching {
                     val words = q.lowercase(NL).split(Regex("\\s+")).filter { it.isNotEmpty() }
-                    ovStops().filter { s -> val hay = (s.town + " " + s.name).lowercase(NL); words.all { it in hay } }
-                        .sortedWith(compareBy({ !it.name.lowercase(NL).startsWith(words.first()) && !it.town.lowercase(NL).startsWith(words.first()) }, { it.name.length })).take(30)
+                    val trains = if (nsKey().isEmpty()) emptyList() else runCatching { nsStations() }.getOrDefault(emptyList())
+                    (trains + ovStops()).filter { s -> val hay = (s.town + " " + s.name).lowercase(NL); words.all { it in hay } }
+                        .sortedWith(compareBy<OvStop>({ !it.code.startsWith("ns:") }, { !it.name.lowercase(NL).startsWith(words.first()) && !it.town.lowercase(NL).startsWith(words.first()) }, { it.name.length })).take(30)
                 }
                 runOnUiThread {
                     if (mySeq != seqNow() || input.text.toString().trim() != q) return@runOnUiThread
