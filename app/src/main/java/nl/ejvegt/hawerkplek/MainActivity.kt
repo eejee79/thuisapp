@@ -11255,7 +11255,11 @@ class MainActivity : Activity() {
                     label.text = "📍  Haltes zoeken…"
                     thread {
                         val r = runCatching {
-                            ovNearby(loc.latitude, loc.longitude).ifEmpty { ovNearby(loc.latitude, loc.longitude, 1500) }
+                            // Zoekgebied vergroten tot er 10 haltes zijn (700 m → 1,5 km → 3 km)
+                            var near = ovNearby(loc.latitude, loc.longitude, 700)
+                            if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 1500)
+                            if (near.size < 10) near = ovNearby(loc.latitude, loc.longitude, 3000)
+                            near
                         }
                         runOnUiThread {
                             if (mySeq != seqNow()) return@runOnUiThread
