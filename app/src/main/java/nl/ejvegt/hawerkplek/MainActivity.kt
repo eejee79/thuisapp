@@ -10688,6 +10688,18 @@ class MainActivity : Activity() {
                                 .filterNotNull().filter { it.isNotEmpty() }.joinToString(" · "), 13f, 0xFFCCCCCC.toInt()))
                         })
                         if (l.optBoolean("cancelled")) addView(ovText("Deze rit vervalt", 13f, 0xFFFF6B6B.toInt(), true))
+                        // Live kaart voor een rit die onderweg is of binnenkort vertrekt
+                        val depT = ovTime(from?.optString("real")?.takeIf { it.isNotEmpty() && it != "null" } ?: from?.optString("time"))
+                        val arrT = ovTime(to?.optString("real")?.takeIf { it.isNotEmpty() && it != "null" } ?: to?.optString("time"))
+                        val nowZ = java.time.ZonedDateTime.now()
+                        if (depT != null && arrT != null && nowZ.isBefore(arrT) && nowZ.isAfter(depT.minusMinutes(90)) && line.isNotEmpty()) {
+                            addView(ovText(if (nowZ.isAfter(depT)) "📡  Rijdt nu · bekijk op de live kaart" else "📡  Live kaart van deze rit", 13f, 0xFF69F0AE.toInt(), true).apply {
+                                setPadding(dp(10), dp(7), dp(10), dp(7)); isClickable = true
+                                background = GradientDrawable().apply { setColor(0xFF1B3326.toInt()); cornerRadius = dp(12).toFloat() }
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) }
+                                setOnClickListener { ovOpenLegLive(l) }
+                            })
+                        }
                         addView(View(this@MainActivity), LinearLayout.LayoutParams(1, dp(6)))
                         addView(stopLine(from, true))
                         val stops = l.optJSONArray("stops") ?: JSONArray()
@@ -10710,6 +10722,39 @@ class MainActivity : Activity() {
                     })
                 }
                 j.optDouble("price", 0.0).takeIf { it > 0 }?.let { body.addView(ovText(String.format(NL, "Prijs ongeveer € %.2f", it), 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(10), 0, 0) }) }
+            }
+        }
+    }
+
+    /** Een stap uit een 9292-reis openen in de live ritweergave (trein via NS, bus/tram/metro via OVapi). */
+    private fun ovOpenLegLive(l: JSONObject) {
+        val mode = l.optString("mode"); val line = l.optString("line")
+        val from = l.optJSONObject("from")
+        val fromName = (from?.optString("name") ?: "").replace(Regex("^Station "), "")
+        val dest = l.optString("destination")
+        if (ovModeLogo(mode) == R.drawable.logo_ns) {
+            if (nsKey().isEmpty()) { Toast.makeText(this, "Vul eerst je NS-sleutel in (OV → Vertrektijden)", Toast.LENGTH_LONG).show(); return }
+            showOvRide(OvPass(line, dest, "TRAIN", null, null, "", "NS", "ns:$line", fromName), fromName)
+            return
+        }
+        val ll = from?.optJSONArray("latlong")
+        if (ll == null || ll.length() < 2) { Toast.makeText(this, "Geen ligging van de halte bekend", Toast.LENGTH_SHORT).show(); return }
+        val planned = ovTime(from.optString("time"))?.toLocalDateTime()
+        Toast.makeText(this, "Rit zoeken…", Toast.LENGTH_SHORT).show()
+        thread {
+            // Halte → haltecodes (OpenStreetMap) → vertrekken (OVapi) → de rit met dit lijnnummer en deze tijd
+            val r = runCatching {
+                val stops = ovNearby(ll.optDouble(0), ll.optDouble(1), 200)
+                val codes = stops.flatMap { it.first.codes }.distinct().take(12)
+                if (codes.isEmpty()) throw IOException("Halte niet gevonden")
+                ovDepartures(codes).filter { it.line.equals(line, true) }
+                    .minByOrNull { pp -> planned?.let { pl -> pp.planned?.let { kotlin.math.abs(java.time.Duration.between(pl, it).toMinutes()) } } ?: 999L }
+                    ?.takeIf { pp -> planned == null || pp.planned == null || kotlin.math.abs(java.time.Duration.between(planned, pp.planned).toMinutes()) <= 5 }
+                    ?: throw IOException("Deze rit staat (nog) niet in de live gegevens")
+            }
+            runOnUiThread {
+                val pp = r.getOrNull() ?: run { Toast.makeText(this, r.exceptionOrNull()?.message ?: "Niet gevonden", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                showOvRide(pp, pp.stopName.ifEmpty { fromName })
             }
         }
     }
