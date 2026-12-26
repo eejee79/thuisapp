@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+    <!-- blauwe tegel -->
+    <path android:fillColor="#FF1565C0"
+        android:pathData="M10,0h28a10,10 0,0 1,10 10v28a10,10 0,0 1,-10 10h-28a10,10 0,0 1,-10 -10v-28a10,10 0,0 1,10 -10z"/>
+    <!-- witte bus -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M14,30c0,1.3 0.6,2.5 1.5,3.3V36c0,0.8 0.7,1.5 1.5,1.5h1.5c0.8,0 1.5,-0.7 1.5,-1.5v-1.5h12V36c0,0.8 0.7,1.5 1.5,1.5h1.5c0.8,0 1.5,-0.7 1.5,-1.5v-2.7c0.9,-0.8 1.5,-2 1.5,-3.3V15c0,-5.2 -5.4,-6 -12,-6s-12,0.8 -12,6v15zM19.3,31.5c-1.2,0 -2.2,-1 -2.2,-2.2s1,-2.2 2.2,-2.2 2.2,1 2.2,2.2 -1,2.2 -2.2,2.2zM28.7,31.5c-1.2,0 -2.2,-1 -2.2,-2.2s1,-2.2 2.2,-2.2 2.2,1 2.2,2.2 -1,2.2 -2.2,2.2zM32,22.5H16V15h16v7.5z"/>
+</vector>

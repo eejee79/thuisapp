@@ -11375,11 +11375,24 @@ class MainActivity : Activity() {
         fun saveFavs(l: List<JSONObject>) = prefs().edit().putString("ov_fav_stops", JSONArray(l).toString()).apply()
         lateinit var showHome: () -> Unit
         fun stopRow(s: OvStop, star: Boolean, onClick: () -> Unit) = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10)); isClickable = true
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(12), dp(10)); isClickable = true
             background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
-            addView(ovText((if (star) "★  " else if (s.code.startsWith("ns:")) "🚆  " else "🚏  ") + s.name, 15f, Color.WHITE, true))
-            if (s.town.isNotEmpty()) addView(ovText(s.town, 12f, 0xFF999999.toInt()))
+            // Logo: NS voor treinstations, blauwe bustegel voor haltes
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(if (s.code.startsWith("ns:")) R.drawable.logo_ns else R.drawable.ic_bus_badge)
+                clipToOutline = true
+                background = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(Color.TRANSPARENT) }
+                contentDescription = if (s.code.startsWith("ns:")) "Treinstation" else "Bushalte"
+            }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(ovText(s.name, 15f, Color.WHITE, true))
+                if (s.town.isNotEmpty()) addView(ovText(s.town, 12f, 0xFF999999.toInt()))
+            })
+            if (star) addView(ovText("★", 18f, 0xFFFFD54F.toInt()))
             setOnClickListener { onClick() }
         }
         fun showStop(s: OvStop) {
