@@ -10945,18 +10945,30 @@ class MainActivity : Activity() {
      */
     private fun ovStops(): List<OvStop> {
         ovStopsCache?.let { return it }
-        val f = java.io.File(filesDir, "ovapi_tpc.json")
-        val text = if (f.exists() && f.length() > 1000 && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
-            else ovGet("/tpc/").also { f.writeText(it) }
-        val o = JSONObject(text)
         class P(val code: String, val name: String, val town: String, val lat: Double, val lon: Double)
-        val pts = ArrayList<P>(o.length())
-        for (k in o.keys()) {
-            val t = o.optJSONObject(k) ?: continue
-            val name = t.optString("TimingPointName")
-            val lat = t.optDouble("Latitude", 0.0); val lon = t.optDouble("Longitude", 0.0)
-            if (name.isEmpty() || lat == 0.0 || lat.isNaN()) continue
-            pts.add(P(k, name, t.optString("TimingPointTown"), lat, lon))
+        fun parse(text: String, prefix: String): List<P> {
+            val o = JSONObject(text)
+            val pts = ArrayList<P>(o.length())
+            for (k in o.keys()) {
+                val t = o.optJSONObject(k) ?: continue
+                val name = t.optString("TimingPointName")
+                val lat = t.optDouble("Latitude", 0.0); val lon = t.optDouble("Longitude", 0.0)
+                if (name.isEmpty() || lat == 0.0 || lat.isNaN()) continue
+                pts.add(P(prefix + k, name, t.optString("TimingPointTown"), lat, lon))
+            }
+            return pts
+        }
+        fun cached(file: String, path: String): String {
+            val f = java.io.File(filesDir, file)
+            return if (f.exists() && f.length() > 1000 && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
+                else ovGet(path).also { f.writeText(it) }
+        }
+        // Haltepunten (TPC) hebben de meeste haltes; geeft OVapi daar geen naam/ligging bij, dan haltegebieden
+        var pts = runCatching { parse(cached("ovapi_tpc.json", "/tpc/"), "") }.getOrDefault(emptyList())
+        ovStopsSource = "haltepunten"
+        if (pts.size < 500) {
+            pts = parse(cached("ovapi_stopareas.json", "/stopareacode/"), "sa:")
+            ovStopsSource = "haltegebieden"
         }
         val merged = pts.groupBy { (it.town + "|" + it.name).lowercase(NL) }.map { (_, g) ->
             OvStop(g.first().code, g.first().name, g.first().town, g.map { it.lat }.average(), g.map { it.lon }.average(), g.map { it.code })
@@ -10964,11 +10976,11 @@ class MainActivity : Activity() {
         ovStopsCache = merged
         return merged
     }
+    @Volatile private var ovStopsSource = ""
 
     /** TPC's van een halte; bij een oude favoriet (alleen naam) opzoeken in de lijst. */
     private fun ovCodesFor(s: OvStop): List<String> =
-        if (s.codes.size > 1 || s.code.all { it.isDigit() }) s.codes
-        else ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
+        ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
 
     private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String)
 
@@ -10989,7 +11001,9 @@ class MainActivity : Activity() {
             }
             if (depth < 3) for (k in o.keys()) o.optJSONObject(k)?.let { collect(it, depth + 1) }
         }
-        codes.distinct().chunked(10).forEach { chunk -> collect(JSONObject(ovGet("/tpc/" + chunk.joinToString(","))), 0) }
+        val (areas, tpcs) = codes.distinct().partition { it.startsWith("sa:") }
+        tpcs.chunked(10).forEach { chunk -> collect(JSONObject(ovGet("/tpc/" + chunk.joinToString(","))), 0) }
+        areas.map { it.removePrefix("sa:") }.chunked(10).forEach { chunk -> collect(JSONObject(ovGet("/stopareacode/" + chunk.joinToString(","))), 0) }
         val now = java.time.LocalDateTime.now().minusMinutes(1)
         return out.filter { (it.expected ?: it.planned)?.isAfter(now) == true }.sortedBy { it.expected ?: it.planned }
     }
@@ -11137,9 +11151,12 @@ class MainActivity : Activity() {
                             if (mySeq != seqNow()) return@runOnUiThread
                             label.text = "📍  Haltes in de buurt"
                             val near = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
-                            val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                            (list.findViewWithTag<View>("ov_near"))?.let { list.removeView(it) }
+                            val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; tag = "ov_near" }
                             near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, "${s.town} · ${d.toInt()} m", s.lat, s.lon, s.codes), false) { showStop(s) }) }
-                            box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud", loc.accuracy.toInt(), (System.currentTimeMillis() - loc.time) / 60_000), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
+                            if (near.isEmpty()) box.addView(ovText("Geen haltes gevonden.", 13f, 0xFFFF8A80.toInt()))
+                            box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud · %d haltes geladen (%s)", loc.accuracy.toInt(),
+                                (System.currentTimeMillis() - loc.time) / 60_000, ovStopsCache?.size ?: 0, ovStopsSource), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
                             list.addView(box, list.indexOfChild(label) + 1)
                         }
                     }
