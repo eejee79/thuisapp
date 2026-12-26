@@ -10833,46 +10833,85 @@ class MainActivity : Activity() {
         }
         paintWhen()
         val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        /** Eén keer plannen via de hulproute; blokkeert. Geeft route-id en reizen. */
+        fun planOnce(a: OvLoc, b: OvLoc, tm: String, t: String?, dy: String?): Pair<String, JSONObject> {
+            var id = prefs().getString("ov_planner_id", "")!!.ifEmpty { null }
+            if (id != null && runCatching { ovRoutes().none { it.optString("route_id") == id } }.getOrDefault(false)) id = null
+            val route = JSONObject().put("name", "Thuisbasis planner").put("from", a.json()).put("to", b.json()).put("timing", tm)
+            if (id != null) route.put("id", id)
+            if (tm != "now" && t != null) route.put("time", t)
+            if (tm != "now" && dy != null) route.put("weekdays", JSONArray().put(dy))
+            fun matches(r: JSONObject) = r.optString("name") == "Thuisbasis planner" &&
+                r.optJSONObject("to")?.optString("label") == b.label && r.optJSONObject("from")?.optString("label") == a.label &&
+                (tm == "now" || (r.optJSONObject("timing")?.optString("mode") == tm && t != null && r.optJSONObject("timing")?.optString("target")?.contains("T$t:") == true))
+            // Opslaan en meteen luisteren: de koppeling plant direct en stuurt het resultaat via het abonnement
+            val ev = haStats().subscribeUntil(JSONObject().put("type", "ov_9292/subscribe"),
+                JSONObject().put("type", "ov_9292/save_route").put("route", route), 25_000) { e ->
+                val rs = e.optJSONArray("routes") ?: JSONArray()
+                (0 until rs.length()).map { rs.getJSONObject(it) }.any { r -> matches(r) && (r.optBoolean("error") || (r.optJSONArray("upcoming")?.length() ?: 0) > 0) }
+            } ?: throw IOException("Geen antwoord van 9292")
+            val rs = ev.optJSONArray("routes") ?: JSONArray()
+            val r = (0 until rs.length()).map { rs.getJSONObject(it) }.firstOrNull { matches(it) } ?: throw IOException("Geen reizen ontvangen")
+            val newId = r.optString("id")
+            prefs().edit().putString("ov_planner_id", newId).apply()
+            if (r.optBoolean("error")) throw IOException("9292 kon deze reis niet plannen")
+            return newId to ovRouteJson(r)
+        }
         body.addView(sheetRow("🔎   Reis plannen", 0xFF4FC3F7.toInt(), dark = true) {
             val a = from; val b = to
             if (a == null || b == null) { Toast.makeText(this, "Kies eerst Van en Naar uit de lijst", Toast.LENGTH_SHORT).show(); return@sheetRow }
             results.removeAllViews()
-            val status = ovText("Reis plannen bij 9292…", 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(8), 0, dp(8)) }
-            results.addView(status)
+            results.addView(ovText("Reis plannen bij 9292…", 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(8), 0, dp(8)) })
+            val tm0 = timing; val t0 = time; val d0 = day
             thread {
-                val r = runCatching {
-                    // Opslaan en meteen luisteren: de koppeling plant direct en stuurt het resultaat via het abonnement
-                    var id = prefs().getString("ov_planner_id", "")!!.ifEmpty { null }
-                    if (id != null && runCatching { ovRoutes().none { it.optString("route_id") == id } }.getOrDefault(false)) id = null
-                    val route = JSONObject().put("name", "Thuisbasis planner").put("from", a.json()).put("to", b.json()).put("timing", timing)
-                    if (id != null) route.put("id", id)
-                    if (timing != "now" && time != null) route.put("time", time)
-                    if (timing != "now" && day != null) route.put("weekdays", JSONArray().put(day))
-                    val wantTo = b.label; val wantFrom = a.label
-                    var newId = id
-                    val ev = haStats().subscribeUntil(JSONObject().put("type", "ov_9292/subscribe"),
-                        JSONObject().put("type", "ov_9292/save_route").put("route", route), 25_000) { e ->
-                        val rs = e.optJSONArray("routes") ?: JSONArray()
-                        (0 until rs.length()).map { rs.getJSONObject(it) }.any { r ->
-                            r.optString("name") == "Thuisbasis planner" && r.optJSONObject("to")?.optString("label") == wantTo &&
-                                r.optJSONObject("from")?.optString("label") == wantFrom &&
-                                (r.optBoolean("error") || (r.optJSONArray("upcoming")?.length() ?: 0) > 0) &&
-                                (timing == "now" || r.optJSONObject("timing")?.optString("mode") == timing)
-                        }
-                    } ?: throw IOException("Geen antwoord van 9292")
-                    val rs = ev.optJSONArray("routes") ?: JSONArray()
-                    val r = (0 until rs.length()).map { rs.getJSONObject(it) }.firstOrNull { it.optString("name") == "Thuisbasis planner" && it.optJSONObject("to")?.optString("label") == wantTo }
-                        ?: throw IOException("Geen reizen ontvangen")
-                    newId = r.optString("id")
-                    prefs().edit().putString("ov_planner_id", newId).apply()
-                    if (r.optBoolean("error")) throw IOException("9292 kon deze reis niet plannen")
-                    newId!! to ovRouteJson(r)
-                }
+                val r = runCatching { planOnce(a, b, tm0, t0, d0) }
                 runOnUiThread {
                     if (mySeq != seqNow()) return@runOnUiThread
                     results.removeAllViews()
                     val (id, rt) = r.getOrNull() ?: run { results.addView(ovText("Plannen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
-                    ovShowJourneys(results, rt, id)
+                    val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    results.addView(list)
+                    ovShowJourneys(list, rt, id)
+                    val seen = HashSet<String>()
+                    var lastDep: java.time.ZonedDateTime? = null
+                    fun track(arr: JSONArray?) {
+                        for (i in 0 until (arr?.length() ?: 0)) {
+                            val j = arr!!.getJSONObject(i); seen.add(j.optString("id"))
+                            ovTime(j.optString("departure_actual").ifEmpty { j.optString("departure") })?.let { if (lastDep == null || it.isAfter(lastDep)) lastDep = it }
+                        }
+                    }
+                    track(rt.optJSONArray("upcoming"))
+                    // "Later": steeds de reizen na de laatst getoonde, zonder einde
+                    lateinit var laterBtn: TextView
+                    laterBtn = ovText("Later  ▾", 15f, 0xFF4FC3F7.toInt(), true).apply {
+                        gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12)); isClickable = true
+                        background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+                        setOnClickListener {
+                            val from1 = lastDep ?: return@setOnClickListener
+                            val next = from1.plusMinutes(1)
+                            val t1 = String.format(NL, "%02d:%02d", next.hour, next.minute)
+                            val d1 = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")[next.dayOfWeek.value - 1]
+                            laterBtn.text = "Later reizen zoeken…"; laterBtn.isEnabled = false
+                            thread {
+                                val rr = runCatching { planOnce(a, b, "departure", t1, d1) }
+                                runOnUiThread {
+                                    if (mySeq != seqNow()) return@runOnUiThread
+                                    laterBtn.isEnabled = true; laterBtn.text = "Later  ▾"
+                                    val (id2, rt2) = rr.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${rr.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                                    val up = rt2.optJSONArray("upcoming") ?: JSONArray()
+                                    var added = 0
+                                    for (i in 0 until up.length()) {
+                                        val j = up.getJSONObject(i)
+                                        if (!seen.add(j.optString("id"))) continue
+                                        list.addView(ovJourneyCard(j, id2)); added++
+                                    }
+                                    track(up)
+                                    if (added == 0) { lastDep = lastDep?.plusMinutes(30); Toast.makeText(this@MainActivity, "Geen nieuwe reizen; tik nog eens voor later", Toast.LENGTH_SHORT).show() }
+                                }
+                            }
+                        }
+                    }
+                    results.addView(laterBtn)
                     results.addView(ovText("☆  Bewaar als vaste route", 14f, 0xFF4FC3F7.toInt(), true).apply {
                         setPadding(dp(4), dp(10), 0, dp(10)); isClickable = true
                         setOnClickListener {
@@ -10881,7 +10920,7 @@ class MainActivity : Activity() {
                                 .setPositiveButton("Bewaren") { _, _ ->
                                     val n = name.text.toString().trim().ifEmpty { "${a.label} – ${b.label}" }
                                     thread {
-                                        val ok = runCatching { ovSaveRoute(null, n, a, b, timing, time) }
+                                        val ok = runCatching { ovSaveRoute(null, n, a, b, tm0, t0) }
                                         runOnUiThread { Toast.makeText(this@MainActivity, if (ok.isSuccess) "Bewaard onder Mijn routes" else "Bewaren mislukt: ${ok.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show() }
                                     }
                                 }.setNegativeButton("Annuleren", null).show()
