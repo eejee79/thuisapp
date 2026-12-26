@@ -10535,6 +10535,31 @@ class MainActivity : Activity() {
         "walking", "walk" -> "🚶"; "bike", "cycling" -> "🚲"; "ondemand", "on_demand", "taxi" -> "🚕"
         else -> "•"
     }
+    /** Logo bij een soort vervoer: NS-logo voor treinen, blauwe bustegel voor bussen; anders null. */
+    private fun ovModeLogo(mode: String): Int? = when (mode.lowercase()) {
+        "fasttrain", "train", "sprinter", "intercity", "rail" -> R.drawable.logo_ns
+        "bus" -> R.drawable.ic_bus_badge
+        else -> null
+    }
+    /** Lijnlabel met logo ervoor (trein/bus), of het symbool voor tram, metro, veer. */
+    private fun ovModePill(mode: String, line: String, color: Int, big: Boolean = false): View {
+        val logo = ovModeLogo(mode) ?: return ovPill("${ovModeIcon(mode)} $line".trim(), color).apply { if (big) textSize = 16f }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(3), dp(3), if (line.isEmpty()) dp(3) else dp(9), dp(3))
+            background = GradientDrawable().apply { setColor(color); cornerRadius = dp(8).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+            val sz = if (big) dp(26) else dp(22)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(logo); clipToOutline = true
+                background = GradientDrawable().apply { cornerRadius = dp(5).toFloat(); setColor(Color.TRANSPARENT) }
+                contentDescription = if (logo == R.drawable.logo_ns) "Trein" else "Bus"
+            }, LinearLayout.LayoutParams(sz, sz).apply { if (line.isNotEmpty()) marginEnd = dp(6) })
+            if (line.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                text = line; textSize = if (big) 16f else 13f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+            })
+        }
+    }
     private fun ovPill(text: String, color: Int, textColor: Int = Color.WHITE) = TextView(this).apply {
         this.text = text; textSize = 13f; setTextColor(textColor); setTypeface(typeface, Typeface.BOLD)
         setPadding(dp(8), dp(3), dp(8), dp(3))
@@ -10581,7 +10606,7 @@ class MainActivity : Activity() {
                     val mode = l.optString("mode")
                     if (mode.equals("Walking", true)) { addView(ovText("🚶", 14f).apply { setPadding(0, 0, dp(6), 0) }); continue }
                     val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
-                    addView(ovPill("${ovModeIcon(mode)} $line".trim(), if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
+                    addView(ovModePill(mode, line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
                 }
             })
         })
@@ -10639,7 +10664,7 @@ class MainActivity : Activity() {
                         val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
                         addView(LinearLayout(this@MainActivity).apply {
                             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                            addView(ovPill("${ovModeIcon(mode)} $line".trim(), 0xFF7A1F3D.toInt()))
+                            addView(ovModePill(mode, line, 0xFF7A1F3D.toInt(), big = true))
                             addView(ovText(listOf(l.optString("description"), l.optString("destination").takeIf { it.isNotEmpty() }?.let { "richting $it" })
                                 .filterNotNull().filter { it.isNotEmpty() }.joinToString(" · "), 13f, 0xFFCCCCCC.toInt()))
                         })
@@ -11154,7 +11179,7 @@ class MainActivity : Activity() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(16)) }
         content.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(ovPill("${ovModeIcon(p.type)} ${p.line}".trim(), 0xFF7A1F3D.toInt()).apply { textSize = 16f })
+            addView(ovModePill(p.type, p.line, 0xFF7A1F3D.toInt(), big = true))
             addView(ovText("richting ${p.dest}", 16f, Color.WHITE, true).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         })
         if (p.operator.isNotEmpty()) content.addView(ovText(p.operator, 12f, 0xFF999999.toInt()).apply { setPadding(0, dp(4), 0, dp(8)) })
@@ -11439,7 +11464,7 @@ class MainActivity : Activity() {
                                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                                     setPadding(dp(4), dp(8), dp(4), dp(8))
                                     if (p.journey.isNotEmpty()) { isClickable = true; setOnClickListener { showOvRide(p, s.name) } }
-                                    addView(ovPill("${ovModeIcon(p.type)} ${p.line}".trim(), 0xFF7A1F3D.toInt()).apply { minWidth = dp(70) })
+                                    addView(ovModePill(p.type, p.line, 0xFF7A1F3D.toInt()).apply { minimumWidth = dp(76) })
                                     addView(LinearLayout(this@MainActivity).apply {
                                         orientation = LinearLayout.VERTICAL
                                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
