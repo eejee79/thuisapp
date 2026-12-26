@@ -10506,16 +10506,20 @@ class MainActivity : Activity() {
         return r.optJSONObject("result")?.optString("id")?.takeIf { it.isNotEmpty() } ?: id ?: throw IOException("Geen route-id")
     }
 
-    /** Alle 9292-routes met hun komende reizen (uit de Lijnen-sensor van elke route). */
+    /** Een route uit het 9292-abonnement omzetten naar de vorm die de schermen gebruiken. */
+    private fun ovRouteJson(r: JSONObject): JSONObject = JSONObject()
+        .put("route_id", r.optString("id")).put("name", r.optString("name"))
+        .put("from", r.optJSONObject("from")?.optString("label") ?: "").put("to", r.optJSONObject("to")?.optString("label") ?: "")
+        .put("timing", r.optJSONObject("timing")?.optString("mode") ?: "now")
+        .put("target_time", r.optJSONObject("timing")?.optString("target") ?: "")
+        .put("upcoming", r.optJSONArray("upcoming") ?: JSONArray()).put("earlier", r.optJSONArray("earlier") ?: JSONArray())
+        .put("error", r.optBoolean("error"))
+
+    /** Alle 9292-routes met hun komende reizen (direct uit de koppeling, niet via de sensoren). */
     private fun ovRoutes(): List<JSONObject> {
-        val tpl = """
-            {%- set ns = namespace(o=[]) -%}
-            {%- for s in states.sensor if s.attributes.route_id is defined and s.attributes.upcoming is defined -%}
-            {%- set ns.o = ns.o + [{'route_id': s.attributes.route_id, 'name': device_attr(s.entity_id, 'name') or '', 'from': s.attributes.get('from'), 'to': s.attributes.get('to'), 'timing': s.attributes.get('timing'), 'target_time': s.attributes.get('target_time') | string, 'upcoming': s.attributes.upcoming, 'earlier': s.attributes.get('earlier') or [], 'updated': s.last_updated | string}] -%}
-            {%- endfor -%}{{ ns.o | tojson }}
-        """.trimIndent()
-        val arr = JSONArray(haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).trim().ifEmpty { "[]" })
-        return (0 until arr.length()).map { arr.getJSONObject(it) }
+        val ev = haStats().subscribeUntil(JSONObject().put("type", "ov_9292/subscribe"), null, 10_000) { true } ?: throw IOException("Geen antwoord van 9292")
+        val arr = ev.optJSONArray("routes") ?: JSONArray()
+        return (0 until arr.length()).map { ovRouteJson(arr.getJSONObject(it)) }
     }
 
     private fun ovTime(iso: String?): java.time.ZonedDateTime? = runCatching {
@@ -10715,6 +10719,8 @@ class MainActivity : Activity() {
         var to = OvLoc.from(runCatching { JSONObject(prefs().getString("ov_to", "")!!) }.getOrNull())
         var timing = "now"
         var time: String? = null
+        var date: java.time.LocalDate? = null      // null = eerstvolgende keer
+        var day: String? = null                    // weekdag voor 9292 (mon..sun), afgeleid van de datum
         fun field(hint: String, init: OvLoc?, onPick: (OvLoc) -> Unit): Pair<EditText, LinearLayout> {
             val input = EditText(this).apply {
                 this.hint = hint; setHintTextColor(0xFF777777.toInt()); setTextColor(Color.WHITE); setSingleLine(); textSize = 16f
@@ -10777,16 +10783,27 @@ class MainActivity : Activity() {
         val whenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(10)) }
         body.addView(whenRow)
         val timeBtn = ovPill("", 0xFF3A3A3A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); visibility = View.GONE; isClickable = true }
+        val dateBtn = ovPill("", 0xFF3A3A3A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); visibility = View.GONE; isClickable = true }
         val modes = listOf("now" to "Nu", "departure" to "Vertrek", "arrival" to "Aankomst")
         val modeChips = modes.map { (k, l) -> k to ovPill(l, 0xFF2A2A2A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); isClickable = true } }
         fun paintWhen() {
             modeChips.forEach { (k, c) -> c.background = GradientDrawable().apply { setColor(if (k == timing) 0xFF7A1F3D.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() } }
             timeBtn.visibility = if (timing == "now") View.GONE else View.VISIBLE
+            dateBtn.visibility = timeBtn.visibility
             timeBtn.text = "🕒 ${time ?: "--:--"}"
+            val today = java.time.LocalDate.now()
+            dateBtn.text = "📅 " + when (date) {
+                null, today -> "vandaag"
+                today.plusDays(1) -> "morgen"
+                else -> date!!.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, NL) + " " + date!!.dayOfMonth + " " +
+                    date!!.month.getDisplayName(java.time.format.TextStyle.SHORT, NL)
+            }
+            day = date?.dayOfWeek?.let { listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")[it.value - 1] }
         }
         modeChips.forEach { (k, c) ->
             c.setOnClickListener {
                 timing = k
+                if (k == "now") date = null
                 if (k != "now" && time == null) {
                     val t = java.time.LocalTime.now().plusMinutes(15)
                     time = String.format(NL, "%02d:%02d", t.hour, t.minute / 5 * 5)
@@ -10795,7 +10812,21 @@ class MainActivity : Activity() {
             }
             whenRow.addView(c)
         }
-        whenRow.addView(timeBtn)
+        val whenRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(10)) }
+        body.addView(whenRow2)
+        whenRow2.addView(dateBtn); whenRow2.addView(timeBtn)
+        dateBtn.setOnClickListener {
+            // 9292 plant op weekdag + tijd: kiezen kan tot een week vooruit
+            val today = java.time.LocalDate.now()
+            val d0 = date ?: today
+            android.app.DatePickerDialog(this, { _, y, m, dd ->
+                date = java.time.LocalDate.of(y, m + 1, dd).let { if (it == today) null else it }
+                paintWhen()
+            }, d0.year, d0.monthValue - 1, d0.dayOfMonth).apply {
+                datePicker.minDate = System.currentTimeMillis() - 1000
+                datePicker.maxDate = System.currentTimeMillis() + 6L * 86_400_000L
+            }.show()
+        }
         timeBtn.setOnClickListener {
             val (h, m) = (time ?: "08:00").split(":").map { it.toInt() }
             android.app.TimePickerDialog(this, { _, hh, mm -> time = String.format(NL, "%02d:%02d", hh, mm); paintWhen() }, h, m, true).show()
@@ -10810,20 +10841,32 @@ class MainActivity : Activity() {
             results.addView(status)
             thread {
                 val r = runCatching {
-                    val started = System.currentTimeMillis()
+                    // Opslaan en meteen luisteren: de koppeling plant direct en stuurt het resultaat via het abonnement
                     var id = prefs().getString("ov_planner_id", "")!!.ifEmpty { null }
-                    id = runCatching { ovSaveRoute(id, "Thuisbasis planner", a, b, timing, time) }.getOrElse { if (id != null) ovSaveRoute(null, "Thuisbasis planner", a, b, timing, time) else throw it }
-                    prefs().edit().putString("ov_planner_id", id).apply()
-                    // Wachten tot de koppeling de nieuwe reizen heeft (laatst bijgewerkt na het opslaan)
-                    var route: JSONObject? = null
-                    for (i in 0 until 20) {
-                        Thread.sleep(1_500)
-                        val rt = ovRoutes().firstOrNull { it.optString("route_id") == id } ?: continue
-                        val upd = ovTime(rt.optString("updated"))?.toInstant()?.toEpochMilli() ?: 0L
-                        route = rt
-                        if (upd >= started - 1_000) break
-                    }
-                    id to (route ?: throw IOException("Geen reizen ontvangen"))
+                    if (id != null && runCatching { ovRoutes().none { it.optString("route_id") == id } }.getOrDefault(false)) id = null
+                    val route = JSONObject().put("name", "Thuisbasis planner").put("from", a.json()).put("to", b.json()).put("timing", timing)
+                    if (id != null) route.put("id", id)
+                    if (timing != "now" && time != null) route.put("time", time)
+                    if (timing != "now" && day != null) route.put("weekdays", JSONArray().put(day))
+                    val wantTo = b.label; val wantFrom = a.label
+                    var newId = id
+                    val ev = haStats().subscribeUntil(JSONObject().put("type", "ov_9292/subscribe"),
+                        JSONObject().put("type", "ov_9292/save_route").put("route", route), 25_000) { e ->
+                        val rs = e.optJSONArray("routes") ?: JSONArray()
+                        (0 until rs.length()).map { rs.getJSONObject(it) }.any { r ->
+                            r.optString("name") == "Thuisbasis planner" && r.optJSONObject("to")?.optString("label") == wantTo &&
+                                r.optJSONObject("from")?.optString("label") == wantFrom &&
+                                (r.optBoolean("error") || (r.optJSONArray("upcoming")?.length() ?: 0) > 0) &&
+                                (timing == "now" || r.optJSONObject("timing")?.optString("mode") == timing)
+                        }
+                    } ?: throw IOException("Geen antwoord van 9292")
+                    val rs = ev.optJSONArray("routes") ?: JSONArray()
+                    val r = (0 until rs.length()).map { rs.getJSONObject(it) }.firstOrNull { it.optString("name") == "Thuisbasis planner" && it.optJSONObject("to")?.optString("label") == wantTo }
+                        ?: throw IOException("Geen reizen ontvangen")
+                    newId = r.optString("id")
+                    prefs().edit().putString("ov_planner_id", newId).apply()
+                    if (r.optBoolean("error")) throw IOException("9292 kon deze reis niet plannen")
+                    newId!! to ovRouteJson(r)
                 }
                 runOnUiThread {
                     if (mySeq != seqNow()) return@runOnUiThread

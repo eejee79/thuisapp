@@ -55,6 +55,47 @@ class HaStats(private val baseUrl: String, private val token: String) {
         }
     }
 
+    /**
+     * Abonneren (id 1), daarna eventueel een verzoek sturen (id 2), en wachten op het eerste event van het abonnement
+     * waarvoor [until] true geeft. Geeft het event (de inhoud van "event") terug, of het laatste event bij een time-out.
+     */
+    fun subscribeUntil(subscribe: JSONObject, then: JSONObject?, timeoutMs: Long, until: (JSONObject) -> Boolean): JSONObject? {
+        val ws = baseUrl.trimEnd('/').replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") + "/api/websocket"
+        val inbox = LinkedBlockingQueue<Any>()
+        val socket = client.newWebSocket(Request.Builder().url(ws).build(), object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) { inbox.put(text) }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { inbox.put(t) }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { inbox.put(IOException("verbinding gesloten: $reason")) }
+        })
+        try {
+            var last: JSONObject? = null
+            var sentThen = then == null
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val m = inbox.poll(deadline - System.currentTimeMillis(), TimeUnit.MILLISECONDS) ?: break
+                if (m is Throwable) throw IOException(m.message ?: "websocket-fout", m)
+                val o = JSONObject(m as String)
+                when (o.optString("type")) {
+                    "auth_required" -> socket.send(JSONObject().put("type", "auth").put("access_token", token).toString())
+                    "auth_invalid" -> throw IOException("Token ongeldig")
+                    "auth_ok" -> socket.send(JSONObject(subscribe.toString()).put("id", 1).toString())
+                    "result" -> {
+                        if (!o.optBoolean("success")) throw IOException(o.optJSONObject("error")?.optString("message") ?: "opvragen mislukt")
+                        if (o.optInt("id") == 1 && !sentThen) { sentThen = true; socket.send(JSONObject(then!!.toString()).put("id", 2).toString()) }
+                    }
+                    "event" -> {
+                        val ev = o.optJSONObject("event") ?: continue
+                        last = ev
+                        if (sentThen && until(ev)) return ev
+                    }
+                }
+            }
+            return last
+        } finally {
+            socket.close(1000, null)
+        }
+    }
+
     /** Eén willekeurig websocket-verzoek; geeft het antwoord (met "result") terug. */
     fun ws(req: JSONObject): JSONObject = session(listOf(req.put("id", 1)))[1] ?: throw IOException("Geen antwoord")
 
