@@ -10664,43 +10664,91 @@ class MainActivity : Activity() {
     }
 
     /** Eén reis als kaart: tijden, vertraging, reisduur, overstappen en de lijnen. Tik = alle stappen. */
+    /** Lijnlabel in NS-stijl: trein geel met donkere tekst, bus/tram/metro/veer blauw met witte tekst. */
+    private fun ovCardPill(mode: String, line: String, cancelled: Boolean): View {
+        val train = ovModeLogo(mode) == R.drawable.logo_ns
+        val bg = when { cancelled -> 0xFF5A2A2A.toInt(); train -> 0xFFFFC917.toInt(); else -> 0xFF1565C0.toInt() }
+        val logo = ovModeLogo(mode)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), if (line.isEmpty()) dp(4) else dp(10), dp(4))
+            background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(8).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) }
+            if (logo != null) addView(ImageView(this@MainActivity).apply {
+                setImageResource(logo); clipToOutline = true
+                background = GradientDrawable().apply { cornerRadius = dp(5).toFloat(); setColor(Color.TRANSPARENT) }
+            }, LinearLayout.LayoutParams(dp(26), dp(26)).apply { if (line.isNotEmpty()) marginEnd = dp(6) })
+            else addView(ovText(ovModeIcon(mode), 16f).apply { setPadding(dp(4), 0, dp(4), 0) })
+            if (line.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                text = line; textSize = 16f; setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (train && !cancelled) 0xFF0B1A3A.toInt() else Color.WHITE)
+                if (cancelled) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
+            })
+        }
+    }
+
+    /** Eén reis als kaart (NS-stijl): tijden, overstappen, reisduur, drukte en de lijnen. Tik = alle stappen. */
     private fun ovJourneyCard(j: JSONObject, routeId: String, tag: String? = null): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(14).toFloat() }
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = GradientDrawable().apply { setColor(0xFF1F2124.toInt()); cornerRadius = dp(16).toFloat(); setStroke(dp(1), 0xFF3A3D42.toInt()) }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
         val cancelled = j.optBoolean("cancelled")
         val delay = j.optInt("delay_min")
         val dep = j.optString("departure_actual").ifEmpty { j.optString("departure") }
+        val depT = ovTime(dep); val arrT = ovTime(j.optString("arrival"))
+        val nextDay = depT != null && arrT != null && arrT.toLocalDate().isAfter(depT.toLocalDate())
         val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(ovText("${ovHm(dep)}  →  ${ovHm(j.optString("arrival"))}", 20f, if (cancelled) 0xFF888888.toInt() else Color.WHITE, true).apply {
+        val times = TextView(this@MainActivity).apply {
+            textSize = 19f; setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (cancelled) 0xFF888888.toInt() else Color.WHITE)
+            val sb = android.text.SpannableStringBuilder("${ovHm(dep)}")
+            if (delay > 0) { val st = sb.length; sb.append(" +$delay"); sb.setSpan(android.text.style.ForegroundColorSpan(0xFFFF6B6B.toInt()), st, sb.length, 0) }
+            sb.append(" – ${ovHm(j.optString("arrival"))}")
+            if (nextDay) { val st = sb.length; sb.append(" +1"); sb.setSpan(android.text.style.ForegroundColorSpan(0xFFFF6B6B.toInt()), st, sb.length, 0) }
+            text = sb
             if (cancelled) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
-        })
-        if (delay > 0) top.addView(ovText("  +$delay", 16f, 0xFFFF6B6B.toInt(), true))
-        top.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
-        ovTime(dep)?.let { t ->
-            val mins = java.time.Duration.between(java.time.ZonedDateTime.now(), t).toMinutes()
-            if (mins in 0..90) top.addView(ovText(if (mins == 0L) "nu" else "over $mins min", 13f, 0xFF4FC3F7.toInt(), true))
+        }
+        top.addView(times, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // Overstappen in een kadertje
+        val transfers = j.optInt("transfers")
+        top.addView(TextView(this@MainActivity).apply {
+            text = transfers.toString(); textSize = 15f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setTextColor(0xFF4FA3F7.toInt())
+            background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(2), 0xFF4FA3F7.toInt()); cornerRadius = dp(4).toFloat() }
+            contentDescription = "$transfers overstappen"
+        }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(10) })
+        // Reisduur u:mm
+        val dur = j.optInt("duration_min")
+        top.addView(ovText("🕒 ${dur / 60}:${String.format(NL, "%02d", dur % 60)}", 17f, if (delay > 0) 0xFFFF6B6B.toInt() else Color.WHITE, true).apply { setPadding(0, 0, dp(8), 0) })
+        // Drukte als gekleurd poppetje
+        ovCrowd(j.optInt("occupancy"))?.let { c ->
+            top.addView(ovText("👤", 18f).apply {
+                contentDescription = "Drukte: $c"
+                alpha = 1f
+                setTextColor(when (c) { "rustig" -> 0xFF69F0AE.toInt(); "gemiddeld" -> 0xFFFFB74D.toInt(); else -> 0xFFFF6B6B.toInt() })
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(when (c) { "rustig" -> 0x3369F0AE; "gemiddeld" -> 0x33FFB74D; else -> 0x33FF6B6B }) }
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+            })
         }
         addView(top)
-        val transfers = j.optInt("transfers")
-        addView(ovText(listOfNotNull(tag, "${j.optInt("duration_min")} min", ovCrowd(j.optInt("occupancy"))?.let { "👥 $it" },
-            if (transfers == 0) "direct" else "$transfers overstap" + if (transfers > 1) "pen" else "",
-            if (cancelled) "VERVALLEN" else null).joinToString("  ·  "), 13f, if (cancelled) 0xFFFF6B6B.toInt() else 0xFFAAAAAA.toInt()).apply {
-            setPadding(0, dp(2), 0, dp(8))
-        })
+        // Tweede regel: wanneer, en eventueel bijzonderheden
+        val info = listOfNotNull(tag, depT?.let { t -> java.time.Duration.between(java.time.ZonedDateTime.now(), t).toMinutes().takeIf { it in 0..90 }?.let { if (it == 0L) "nu" else "over $it min" } },
+            if (cancelled) "VERVALLEN" else null)
+        if (info.isNotEmpty()) addView(ovText(info.joinToString("  ·  "), 13f, if (cancelled) 0xFFFF6B6B.toInt() else 0xFF4FC3F7.toInt(), true).apply { setPadding(0, dp(2), 0, 0) })
+        addView(View(this@MainActivity), LinearLayout.LayoutParams(1, dp(10)))
         val legs = j.optJSONArray("legs") ?: JSONArray()
         addView(android.widget.HorizontalScrollView(this@MainActivity).apply {
             isHorizontalScrollBarEnabled = false
             addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 for (i in 0 until legs.length()) {
                     val l = legs.getJSONObject(i)
                     val mode = l.optString("mode")
-                    if (mode.equals("Walking", true)) { addView(ovText("🚶", 14f).apply { setPadding(0, 0, dp(6), 0) }); continue }
+                    if (mode.equals("Walking", true)) continue
                     val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
                     // In de lijst alleen lijnnummers (IC19, S45); het ritnummer staat in de details
-                    addView(ovModePill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) (nsLineFor(line) ?: "") else line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
+                    addView(ovCardPill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) (nsLineFor(line) ?: "") else line, l.optBoolean("cancelled")))
                 }
             })
         })
@@ -10903,7 +10951,7 @@ class MainActivity : Activity() {
         val dest = l.optString("destination")
         if (ovModeLogo(mode) == R.drawable.logo_ns) {
             if (nsKey().isEmpty()) { Toast.makeText(this, "Vul eerst je NS-sleutel in (OV → Vertrektijden)", Toast.LENGTH_LONG).show(); return }
-            showOvRide(OvPass(line, dest, "TRAIN", null, null, "", "NS", "ns:$line", fromName), fromName)
+            showOvRide(OvPass(ovTrainLabel(line), dest, "TRAIN", null, null, "", "NS", "ns:$line", fromName), fromName)
             return
         }
         Toast.makeText(this, "Rit zoeken…", Toast.LENGTH_SHORT).show()
@@ -11267,7 +11315,13 @@ class MainActivity : Activity() {
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
                         setOnClickListener {
                             val f0 = firstDep ?: return@setOnClickListener
-                            val start = f0.minusMinutes(45)
+                            // 9292 plant niet in het verleden (een tijd die al voorbij is wordt volgende week): niet vóór nu
+                            val nowMin = java.time.ZonedDateTime.now().plusMinutes(1)
+                            val start = f0.minusMinutes(45).let { if (it.isBefore(nowMin)) nowMin else it }
+                            if (!start.isBefore(f0.minusMinutes(1))) {
+                                Toast.makeText(this@MainActivity, "Eerdere reizen zijn al vertrokken", Toast.LENGTH_SHORT).show()
+                                return@setOnClickListener
+                            }
                             val t1 = String.format(NL, "%02d:%02d", start.hour, start.minute)
                             val d1 = listOf("mon", "tue", "wed", "thu", "fri", "sat", "sun")[start.dayOfWeek.value - 1]
                             earlierBtn.text = "Eerdere reizen zoeken…"; earlierBtn.isEnabled = false
@@ -11289,7 +11343,8 @@ class MainActivity : Activity() {
                             }
                         }
                     }
-                    results.addView(earlierBtn)
+                    // Alleen tonen als er tussen nu en de eerste reis nog iets kan vertrekken
+                    if (firstDep?.isAfter(java.time.ZonedDateTime.now().plusMinutes(5)) == true) results.addView(earlierBtn)
                     results.addView(earlierList)
                     results.addView(list)
                     ovShowJourneys(list, rt, id)
@@ -11512,14 +11567,76 @@ class MainActivity : Activity() {
     }
 
     /** Eén rit (OVapi): alle haltes met tijden, live waar de bus/tram nu is; ververst elke 30 s. */
+    /** Treininfo van NS Virtual Train: materieel, lengte, treinstellen, voorzieningen, plaatjes. */
+    private fun nsTrainInfo(rit: String): JSONObject? {
+        for (path in listOf("/virtual-train-api/api/v1/trein/$rit?features=zitplaats,platformitems,cta,druktev2", "/virtual-train-api/v1/trein/$rit", "/virtual-train-api/api/v1/trein/$rit"))
+            runCatching { nsGet(path) }.getOrNull()?.let { return it.optJSONObject("payload") ?: it }
+        return null
+    }
+    private fun nsRenderMaterial(into: LinearLayout, m: JSONObject) {
+        val parts = m.optJSONArray("materieeldelen") ?: JSONArray()
+        val delen = (0 until parts.length()).mapNotNull { parts.optJSONObject(it) }
+        if (delen.isEmpty()) return
+        val lengte = m.optInt("lengte").takeIf { it > 0 } ?: delen.sumOf { d -> d.optJSONArray("bakken")?.length() ?: 0 }.takeIf { it > 0 }
+        val stellen = delen.mapNotNull { it.optString("materieelnummer").takeIf { n -> n.isNotEmpty() && n != "0" } }
+        val types = delen.map { it.optString("type").substringBefore(' ') }.filter { it.isNotEmpty() }.distinct()
+        val fiets = delen.sumOf { d -> d.optInt("aantalFietsplekken", 0) + d.optInt("fietsplekken", 0) }
+        val fac = delen.flatMap { d -> d.optJSONArray("faciliteiten")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList() }.toSet()
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(8)) }
+        fun cell(k: String, v: String) = grid.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(0, 0, dp(22), 0)
+            addView(ovText(k, 13f, 0xFF999999.toInt())); addView(ovText(v, 16f, Color.WHITE))
+        })
+        lengte?.let { cell("Lengte", "$it delen") }
+        if (stellen.isNotEmpty()) cell("Treinstel", stellen.joinToString(" + "))
+        if (types.isNotEmpty()) cell("Materieel", types.joinToString(" + "))
+        if (fiets > 0) cell("Fietsplekken", fiets.toString())
+        into.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(grid) })
+        val icons = listOfNotNull(
+            if (fac.any { it.contains("TOILET", true) }) "WC" else null,
+            if (fac.any { it.contains("TOEGANKELIJK", true) || it.contains("ROLSTOEL", true) }) "♿" else null,
+            if (fac.any { it.contains("FIETS", true) }) "🚲" else null,
+            if (fac.any { it.contains("STILTE", true) }) "🤫" else null,
+            if (fac.any { it.contains("WIFI", true) }) "📶" else null,
+            if (fac.any { it.contains("STROOM", true) }) "🔌" else null,
+        )
+        if (icons.isNotEmpty()) into.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(8))
+            icons.forEach { ic -> addView(ovText(ic, 14f, 0xFF0B1A3A.toInt(), true).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+            }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(8) }) }
+        })
+        // Plaatjes van de treinstellen achter elkaar
+        val imgs = delen.mapNotNull { d -> d.optString("afbeelding").takeIf { it.startsWith("http") } ?: d.optJSONObject("afbeelding")?.optString("url")?.takeIf { it.startsWith("http") } }
+        if (imgs.isNotEmpty()) into.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false; tag = NO_SWIPE
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                imgs.forEach { u -> addView(ImageView(this@MainActivity).apply { adjustViewBounds = true; loadImage(this, u) },
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(64))) }
+            })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(70)).apply { bottomMargin = dp(8) })
+    }
+
     private fun showOvRide(p: OvPass, fromStop: String) {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(16)) }
+        val isTrain = p.journey.startsWith("ns:")
+        val rit = p.journey.removePrefix("ns:")
         content.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(ovModePill(p.type, p.line, 0xFF7A1F3D.toInt(), big = true))
-            addView(ovText("richting ${p.dest}", 16f, Color.WHITE, true).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            addView(ovCardPill(p.type, p.line, false))
+            addView(ovText(if (isTrain) "" else p.operator, 14f, 0xFFBBBBBB.toInt()).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            if (isTrain && rit.isNotEmpty()) addView(ovText("Rit $rit", 17f, Color.WHITE, true))
         })
-        if (p.operator.isNotEmpty()) content.addView(ovText(p.operator, 12f, 0xFF999999.toInt()).apply { setPadding(0, dp(4), 0, dp(8)) })
+        content.addView(ovText("Richting ${p.dest}", 18f, Color.WHITE, true).apply { setPadding(0, dp(8), 0, dp(6)) })
+        // Treinstel, lengte, materieel en voorzieningen (NS Virtual Train)
+        val material = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(material)
+        if (isTrain && rit.isNotEmpty() && nsKey().isNotEmpty()) thread {
+            val m = runCatching { nsTrainInfo(rit) }.getOrNull()
+            runOnUiThread { if (m != null) nsRenderMaterial(material, m) }
+        }
         // Live kaart: route, jouw halte en waar de bus/trein nu is
         val (mapView, js) = ovMap()
         content.addView(android.widget.FrameLayout(this).apply {
@@ -11574,13 +11691,29 @@ class MainActivity : Activity() {
                             val here = x.optString("TimingPointName") == fromStop
                             body.addView(LinearLayout(this@MainActivity).apply {
                                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                                setPadding(dp(6), dp(7), dp(6), dp(7))
-                                if (here) background = GradientDrawable().apply { setColor(0xFF3A2430.toInt()); cornerRadius = dp(10).toFloat() }
-                                alpha = if (passed) 0.45f else 1f
-                                // tijdlijn-bolletje: groen = hier is hij nu
-                                addView(ovText(when { i == lastPassed -> "🟢"; passed -> "●"; else -> "○" }, 12f, if (passed) 0xFF888888.toInt() else 0xFF4FC3F7.toInt()).apply { minWidth = dp(26) })
+                                minimumHeight = dp(56)
+                                if (here) background = GradientDrawable().apply { setColor(0xFF2A2E35.toInt()); cornerRadius = dp(10).toFloat() }
+                                alpha = if (passed) 0.5f else 1f
                                 addView(ovText(expected?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) } ?: "–", 15f,
-                                    if (late > 0) 0xFFFF6B6B.toInt() else Color.WHITE, true).apply { minWidth = dp(58) })
+                                    if (late > 0) 0xFFFF6B6B.toInt() else Color.WHITE, true).apply { minWidth = dp(54); setPadding(dp(6), 0, 0, 0) })
+                                // Tijdlijn in NS-stijl: gele lijn met bolletjes; jouw halte open, de plek van het voertuig groen
+                                val lineColor = if (isTrain) 0xFFFFC917.toInt() else 0xFF4FA3F7.toInt()
+                                addView(android.widget.FrameLayout(this@MainActivity).apply {
+                                    addView(View(this@MainActivity).apply { setBackgroundColor(lineColor) },
+                                        android.widget.FrameLayout.LayoutParams(dp(4), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL).apply {
+                                            if (i == 0) topMargin = dp(28); if (i == stops.size - 1) bottomMargin = dp(28)
+                                        })
+                                    addView(View(this@MainActivity).apply {
+                                        background = GradientDrawable().apply {
+                                            shape = GradientDrawable.OVAL
+                                            when {
+                                                i == lastPassed -> { setColor(0xFF69F0AE.toInt()); setStroke(dp(3), 0xFF1E1E1E.toInt()) }
+                                                here -> { setColor(0xFF1E1E1E.toInt()); setStroke(dp(4), lineColor) }
+                                                else -> setColor(lineColor)
+                                            }
+                                        }
+                                    }, android.widget.FrameLayout.LayoutParams(if (here || i == lastPassed) dp(20) else dp(14), if (here || i == lastPassed) dp(20) else dp(14), Gravity.CENTER))
+                                }, LinearLayout.LayoutParams(dp(28), dp(56)).apply { marginEnd = dp(12) })
                                 addView(LinearLayout(this@MainActivity).apply {
                                     orientation = LinearLayout.VERTICAL
                                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -11591,7 +11724,7 @@ class MainActivity : Activity() {
                                 })
                             })
                         }
-                        body.addView(ovText("🟢 = hier is hij nu · ververst elke 30 s", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+                        body.addView(ovText("Groen bolletje = hier is hij nu · open bolletje = jouw halte · ververst elke 30 s", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
                     }
                 }
                 thread {
