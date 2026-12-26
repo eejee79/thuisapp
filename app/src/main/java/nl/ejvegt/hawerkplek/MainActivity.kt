@@ -10926,7 +10926,7 @@ class MainActivity : Activity() {
 
     // ---------- Vertrektijden per halte (OVapi: bus, tram, metro, veer) ----------
 
-    private class OvStop(val code: String, val name: String, val town: String, val lat: Double, val lon: Double)
+    private class OvStop(val code: String, val name: String, val town: String, val lat: Double, val lon: Double, val codes: List<String> = listOf(code))
     @Volatile private var ovStopsCache: List<OvStop>? = null
 
     private fun ovGet(path: String): String {
@@ -10939,53 +10939,57 @@ class MainActivity : Activity() {
         return stream.bufferedReader().use { it.readText() }
     }
 
-    /** Alle haltes (stopareas) van OVapi; een week bewaard op het toestel. */
+    /**
+     * Alle haltepunten (TPC's) van OVapi, samengevoegd per naam + plaats (beide richtingen = één halte);
+     * een week bewaard op het toestel. De lijst met haltegebieden mist veel haltes, deze niet.
+     */
     private fun ovStops(): List<OvStop> {
         ovStopsCache?.let { return it }
-        val f = java.io.File(filesDir, "ovapi_stopareas.json")
-        val text = if (f.exists() && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
-            else ovGet("/stopareacode/").also { f.writeText(it) }
+        val f = java.io.File(filesDir, "ovapi_tpc.json")
+        val text = if (f.exists() && f.length() > 1000 && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
+            else ovGet("/tpc/").also { f.writeText(it) }
         val o = JSONObject(text)
-        val out = ArrayList<OvStop>(o.length())
+        class P(val code: String, val name: String, val town: String, val lat: Double, val lon: Double)
+        val pts = ArrayList<P>(o.length())
         for (k in o.keys()) {
-            val s = o.optJSONObject(k) ?: continue
-            val name = s.optString("TimingPointName")
-            if (name.isEmpty()) continue
-            out.add(OvStop(k, name, s.optString("TimingPointTown"), s.optDouble("Latitude", 0.0), s.optDouble("Longitude", 0.0)))
+            val t = o.optJSONObject(k) ?: continue
+            val name = t.optString("TimingPointName")
+            val lat = t.optDouble("Latitude", 0.0); val lon = t.optDouble("Longitude", 0.0)
+            if (name.isEmpty() || lat == 0.0 || lat.isNaN()) continue
+            pts.add(P(k, name, t.optString("TimingPointTown"), lat, lon))
         }
-        // Dezelfde halte komt per richting vaak dubbel voor: samenvoegen op naam + plaats
-        val merged = out.groupBy { (it.town + "|" + it.name).lowercase(NL) }.map { it.value.first() }
+        val merged = pts.groupBy { (it.town + "|" + it.name).lowercase(NL) }.map { (_, g) ->
+            OvStop(g.first().code, g.first().name, g.first().town, g.map { it.lat }.average(), g.map { it.lon }.average(), g.map { it.code })
+        }
         ovStopsCache = merged
         return merged
     }
-    /** Alle codes met dezelfde naam en plaats (beide richtingen van een halte). */
-    private fun ovStopsSameName(s: OvStop): List<String> {
-        val f = java.io.File(filesDir, "ovapi_stopareas.json")
-        return runCatching {
-            val o = JSONObject(f.readText())
-            o.keys().asSequence().filter { c -> o.optJSONObject(c)?.let { it.optString("TimingPointName") == s.name && it.optString("TimingPointTown") == s.town } == true }.toList()
-        }.getOrDefault(listOf(s.code)).ifEmpty { listOf(s.code) }.take(8)
-    }
+
+    /** TPC's van een halte; bij een oude favoriet (alleen naam) opzoeken in de lijst. */
+    private fun ovCodesFor(s: OvStop): List<String> =
+        if (s.codes.size > 1 || s.code.all { it.isDigit() }) s.codes
+        else ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
 
     private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String)
 
+    /** Vertrekken van een of meer haltepunten (TPC's). */
     private fun ovDepartures(codes: List<String>): List<OvPass> {
-        val o = JSONObject(ovGet("/stopareacode/" + codes.joinToString(",")))
         val out = ArrayList<OvPass>()
         fun t(s: String) = runCatching { java.time.LocalDateTime.parse(s) }.getOrNull()
-        for (area in o.keys()) {
-            val a = o.optJSONObject(area) ?: continue
-            for (tpc in a.keys()) {
-                val passes = a.optJSONObject(tpc)?.optJSONObject("Passes") ?: continue
+        fun collect(o: JSONObject, depth: Int) {
+            o.optJSONObject("Passes")?.let { passes ->
                 for (pk in passes.keys()) {
                     val p = passes.optJSONObject(pk) ?: continue
                     val st = p.optString("TripStopStatus")
-                    if (st == "PASSED" || st == "ARRIVED" && p.optString("TargetDepartureTime").isEmpty()) continue
+                    if (st == "PASSED") continue
                     out.add(OvPass(p.optString("LinePublicNumber"), p.optString("DestinationName50"), p.optString("TransportType"),
                         t(p.optString("TargetDepartureTime")), t(p.optString("ExpectedDepartureTime")), st, p.optString("OperatorCode")))
                 }
+                return
             }
+            if (depth < 3) for (k in o.keys()) o.optJSONObject(k)?.let { collect(it, depth + 1) }
         }
+        codes.distinct().chunked(10).forEach { chunk -> collect(JSONObject(ovGet("/tpc/" + chunk.joinToString(","))), 0) }
         val now = java.time.LocalDateTime.now().minusMinutes(1)
         return out.filter { (it.expected ?: it.planned)?.isAfter(now) == true }.sortedBy { it.expected ?: it.planned }
     }
@@ -11032,7 +11036,7 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     val f = favs()
                     if (f.removeAll { it.optString("name") == s.name && it.optString("town") == s.town }) { text = "☆" }
-                    else { f.add(JSONObject().put("code", s.code).put("name", s.name).put("town", s.town).put("lat", s.lat).put("lon", s.lon)); text = "★" }
+                    else { f.add(JSONObject().put("code", s.code).put("codes", JSONArray(s.codes)).put("name", s.name).put("town", s.town).put("lat", s.lat).put("lon", s.lon)); text = "★" }
                     saveFavs(f)
                 }
             })
@@ -11044,7 +11048,7 @@ class MainActivity : Activity() {
                 override fun run() {
                     if (stopped || mySeq != seqNow()) return
                     thread {
-                        val res = runCatching { ovDepartures(ovStopsSameName(s)) }
+                        val res = runCatching { ovDepartures(ovCodesFor(s)) }
                         runOnUiThread {
                             if (stopped || mySeq != seqNow() || rows.parent == null) return@runOnUiThread
                             rows.removeAllViews()
@@ -11090,7 +11094,11 @@ class MainActivity : Activity() {
             val f = favs()
             if (f.isNotEmpty()) {
                 list.addView(ovText("FAVORIETEN", 12f, 0xFF999999.toInt(), true).apply { letterSpacing = 0.06f; setPadding(dp(2), dp(4), 0, dp(6)) })
-                f.forEach { o -> val s = OvStop(o.optString("code"), o.optString("name"), o.optString("town"), o.optDouble("lat"), o.optDouble("lon")); list.addView(stopRow(s, true) { showStop(s) }) }
+                f.forEach { o ->
+                    val cs = o.optJSONArray("codes")?.let { a -> (0 until a.length()).map { a.optString(it) } }?.filter { it.isNotEmpty() } ?: listOf(o.optString("code"))
+                    val s = OvStop(o.optString("code"), o.optString("name"), o.optString("town"), o.optDouble("lat"), o.optDouble("lon"), cs)
+                    list.addView(stopRow(s, true) { showStop(s) })
+                }
             }
             list.addView(ovText("📍  Haltes in de buurt", 15f, 0xFF4FC3F7.toInt(), true).apply {
                 setPadding(dp(4), dp(10), 0, dp(10)); isClickable = true
@@ -11102,10 +11110,23 @@ class MainActivity : Activity() {
                         return@setOnClickListener
                     }
                     val lm = getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
-                    val loc = listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.PASSIVE_PROVIDER)
+                    val label = this
+                    label.text = "📍  Locatie bepalen…"
+                    // Eerst een verse locatie vragen (max. 8 s); anders de laatst bekende
+                    fun lastKnown() = listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.PASSIVE_PROVIDER)
                         .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }.maxByOrNull { it.time }
-                    if (loc == null) { Toast.makeText(this@MainActivity, "Locatie nog niet bekend; open even Maps en probeer opnieuw", Toast.LENGTH_LONG).show(); return@setOnClickListener }
-                    text = "📍  Haltes zoeken…"
+                    fun withLocation(cb: (android.location.Location?) -> Unit) {
+                        val provider = listOf(android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.GPS_PROVIDER).firstOrNull { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+                        if (provider == null || android.os.Build.VERSION.SDK_INT < 30) { cb(lastKnown()); return }
+                        var done = false
+                        val cancel = android.os.CancellationSignal()
+                        handler.postDelayed({ if (!done) { done = true; cancel.cancel(); cb(lastKnown()) } }, 8_000)
+                        runCatching {
+                            lm.getCurrentLocation(provider, cancel, mainExecutor) { l -> if (!done) { done = true; cb(l ?: lastKnown()) } }
+                        }.onFailure { if (!done) { done = true; cb(lastKnown()) } }
+                    }
+                    withLocation { loc -> if (loc == null) { label.text = "📍  Haltes in de buurt"; Toast.makeText(this@MainActivity, "Locatie niet bekend; staat locatie aan?", Toast.LENGTH_LONG).show(); return@withLocation }
+                    label.text = "📍  Haltes zoeken…"
                     thread {
                         val r = runCatching {
                             ovStops().map { s ->
@@ -11114,12 +11135,14 @@ class MainActivity : Activity() {
                         }
                         runOnUiThread {
                             if (mySeq != seqNow()) return@runOnUiThread
-                            text = "📍  Haltes in de buurt"
+                            label.text = "📍  Haltes in de buurt"
                             val near = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
                             val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, "${s.town} · ${d.toInt()} m", s.lat, s.lon), false) { showStop(s) }) }
-                            list.addView(box, list.indexOfChild(this) + 1)
+                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, "${s.town} · ${d.toInt()} m", s.lat, s.lon, s.codes), false) { showStop(s) }) }
+                            box.addView(ovText(String.format(NL, "Je locatie: ±%d m nauwkeurig, %d min oud", loc.accuracy.toInt(), (System.currentTimeMillis() - loc.time) / 60_000), 11f, 0xFF777777.toInt()).apply { setPadding(dp(4), 0, 0, dp(6)) })
+                            list.addView(box, list.indexOfChild(label) + 1)
                         }
+                    }
                     }
                 }
             })
