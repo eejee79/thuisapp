@@ -7619,6 +7619,7 @@ class MainActivity : Activity() {
             "films" to { second -> searchTile(second) },
             "library" to { second -> libraryTile(second) },
             "downloads" to { second -> downloadsTile(second) },
+            "ov" to { second -> ovTile(second) },
         ) + MEDIA_APPS.filter { it.pkg != KODI_PKG && it.pkg != "com.netflix.ninja" }.map { app -> app.pkg to { second: Boolean -> appTile(app, second) } }
 
     private fun tileOrder(): List<String> {
@@ -10462,6 +10463,697 @@ class MainActivity : Activity() {
     }
 
     /** Onderblad-dialoog in dezelfde stijl als Mijn muziek. */
+    // ================= OV: reis plannen (9292 via Home Assistant) en vertrektijden (OVapi) =================
+
+    private fun ovTile(second: Boolean): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        contentDescription = "OV"
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_ov)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = "OV"; textSize = 13f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+        })
+        setupTile(0xFF7A1F3D.toInt(), second) { showOv() }
+    }
+
+    private class OvLoc(val id: String, val label: String, val lat: Double, val lon: Double, val sub: String) {
+        fun json(): JSONObject = JSONObject().put("id", id).put("label", label).put("latlong", JSONArray().put(lat).put(lon))
+        fun store(): JSONObject = json().put("sub", sub)
+        companion object {
+            fun from(o: JSONObject?): OvLoc? {
+                if (o == null || o.optString("id").isEmpty()) return null
+                val ll = o.optJSONArray("latlong")
+                return OvLoc(o.optString("id"), o.optString("label"), ll?.optDouble(0) ?: 0.0, ll?.optDouble(1) ?: 0.0,
+                    o.optString("sub").ifEmpty { listOf(o.optString("category"), o.optString("place")).filter { it.isNotEmpty() }.joinToString(" · ") })
+            }
+        }
+    }
+
+    private fun ovLocations(q: String): List<OvLoc> {
+        val arr = haStats().ws(JSONObject().put("type", "ov_9292/locations").put("query", q)).optJSONArray("result") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { OvLoc.from(arr.optJSONObject(it)) }
+    }
+
+    /** Route opslaan in de 9292-koppeling (nieuw als id null is); geeft het route-id. */
+    private fun ovSaveRoute(id: String?, name: String, from: OvLoc, to: OvLoc, timing: String, time: String?): String {
+        val route = JSONObject().put("name", name).put("from", from.json()).put("to", to.json()).put("timing", timing)
+        if (id != null) route.put("id", id)
+        if (timing != "now" && time != null) route.put("time", time)
+        val r = haStats().ws(JSONObject().put("type", "ov_9292/save_route").put("route", route))
+        return r.optJSONObject("result")?.optString("id")?.takeIf { it.isNotEmpty() } ?: id ?: throw IOException("Geen route-id")
+    }
+
+    /** Alle 9292-routes met hun komende reizen (uit de Lijnen-sensor van elke route). */
+    private fun ovRoutes(): List<JSONObject> {
+        val tpl = """
+            {%- set ns = namespace(o=[]) -%}
+            {%- for s in states.sensor if s.attributes.route_id is defined and s.attributes.upcoming is defined -%}
+            {%- set ns.o = ns.o + [{'route_id': s.attributes.route_id, 'name': device_attr(s.entity_id, 'name') or '', 'from': s.attributes.get('from'), 'to': s.attributes.get('to'), 'timing': s.attributes.get('timing'), 'target_time': s.attributes.get('target_time') | string, 'upcoming': s.attributes.upcoming, 'earlier': s.attributes.get('earlier') or [], 'updated': s.last_updated | string}] -%}
+            {%- endfor -%}{{ ns.o | tojson }}
+        """.trimIndent()
+        val arr = JSONArray(haRequest("POST", "/api/template", JSONObject().put("template", tpl).toString()).trim().ifEmpty { "[]" })
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+
+    private fun ovTime(iso: String?): java.time.ZonedDateTime? = runCatching {
+        java.time.OffsetDateTime.parse(iso!!.trim().replace(' ', 'T')).atZoneSameInstant(java.time.ZoneId.systemDefault())
+    }.getOrNull()
+    private fun ovHm(iso: String?) = ovTime(iso)?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) } ?: "–"
+    private fun ovModeIcon(mode: String) = when (mode.lowercase()) {
+        "fasttrain", "train", "sprinter", "intercity", "rail" -> "🚆"
+        "bus" -> "🚌"; "tram" -> "🚊"; "subway", "metro" -> "🚇"; "ferry", "boat" -> "⛴"
+        "walking", "walk" -> "🚶"; "bike", "cycling" -> "🚲"; "ondemand", "on_demand", "taxi" -> "🚕"
+        else -> "•"
+    }
+    private fun ovPill(text: String, color: Int, textColor: Int = Color.WHITE) = TextView(this).apply {
+        this.text = text; textSize = 13f; setTextColor(textColor); setTypeface(typeface, Typeface.BOLD)
+        setPadding(dp(8), dp(3), dp(8), dp(3))
+        background = GradientDrawable().apply { setColor(color); cornerRadius = dp(8).toFloat() }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+    }
+    private fun ovText(t: String, size: Float = 14f, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(color); if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    /** Eén reis als kaart: tijden, vertraging, reisduur, overstappen en de lijnen. Tik = alle stappen. */
+    private fun ovJourneyCard(j: JSONObject, routeId: String, tag: String? = null): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(14).toFloat() }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        val cancelled = j.optBoolean("cancelled")
+        val delay = j.optInt("delay_min")
+        val dep = j.optString("departure_actual").ifEmpty { j.optString("departure") }
+        val top = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(ovText("${ovHm(dep)}  →  ${ovHm(j.optString("arrival"))}", 20f, if (cancelled) 0xFF888888.toInt() else Color.WHITE, true).apply {
+            if (cancelled) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
+        })
+        if (delay > 0) top.addView(ovText("  +$delay", 16f, 0xFFFF6B6B.toInt(), true))
+        top.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+        ovTime(dep)?.let { t ->
+            val mins = java.time.Duration.between(java.time.ZonedDateTime.now(), t).toMinutes()
+            if (mins in 0..90) top.addView(ovText(if (mins == 0L) "nu" else "over $mins min", 13f, 0xFF4FC3F7.toInt(), true))
+        }
+        addView(top)
+        val transfers = j.optInt("transfers")
+        addView(ovText(listOfNotNull(tag, "${j.optInt("duration_min")} min",
+            if (transfers == 0) "direct" else "$transfers overstap" + if (transfers > 1) "pen" else "",
+            if (cancelled) "VERVALLEN" else null).joinToString("  ·  "), 13f, if (cancelled) 0xFFFF6B6B.toInt() else 0xFFAAAAAA.toInt()).apply {
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val legs = j.optJSONArray("legs") ?: JSONArray()
+        addView(android.widget.HorizontalScrollView(this@MainActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                for (i in 0 until legs.length()) {
+                    val l = legs.getJSONObject(i)
+                    val mode = l.optString("mode")
+                    if (mode.equals("Walking", true)) { addView(ovText("🚶", 14f).apply { setPadding(0, 0, dp(6), 0) }); continue }
+                    val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
+                    addView(ovPill("${ovModeIcon(mode)} $line".trim(), if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
+                }
+            })
+        })
+        isClickable = true
+        setOnClickListener { showOvJourney(j.optString("id"), routeId) }
+    }
+
+    /** Alle stappen van een reis: lopen, voertuig, perron, tussenstops en storingen. */
+    private fun showOvJourney(journeyId: String, routeId: String) {
+        if (journeyId.isEmpty()) return
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(16)) }
+        content.addView(ovText("Reisdetails", 19f, Color.WHITE, true).apply { setPadding(0, 0, 0, dp(10)) })
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(body)
+        body.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
+        val dlg = sheetDialog(ScrollView(this).apply {
+            addView(content)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.8).toInt())
+        })
+        dlg.show()
+        thread {
+            val r = runCatching { haStats().ws(JSONObject().put("type", "ov_9292/journey").put("journey_id", journeyId).put("route_id", routeId)).optJSONObject("result") }
+            runOnUiThread {
+                body.removeAllViews()
+                val j = r.getOrNull() ?: run { body.addView(ovText("Kon de reis niet ophalen: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                val legs = j.optJSONArray("legs") ?: JSONArray()
+                fun stopLine(s: JSONObject?, bold: Boolean): View = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(3), 0, dp(3))
+                    val planned = s?.optString("time"); val real = s?.optString("real")?.takeIf { it.isNotEmpty() && it != "null" } ?: planned
+                    val late = ovTime(planned)?.let { p -> ovTime(real)?.let { java.time.Duration.between(p, it).toMinutes() } } ?: 0L
+                    addView(ovText(ovHm(real), 15f, if (late > 0) 0xFFFF6B6B.toInt() else Color.WHITE, true).apply { minWidth = dp(56) })
+                    addView(ovText((s?.optString("name") ?: "").replace(Regex("^Station "), ""), 15f, Color.WHITE, bold).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    s?.optString("platform")?.takeIf { it.isNotEmpty() && it != "null" }?.let { addView(ovPill("spoor $it", 0xFF0B4F8A.toInt())) }
+                }
+                for (i in 0 until legs.length()) {
+                    val l = legs.getJSONObject(i)
+                    val mode = l.optString("mode")
+                    val from = l.optJSONObject("from"); val to = l.optJSONObject("to")
+                    if (mode.equals("Walking", true)) {
+                        val mins = ovTime(from?.optString("time"))?.let { a -> ovTime(to?.optString("time"))?.let { b -> java.time.Duration.between(a, b).toMinutes() } }
+                        val m = l.optInt("distance_m")
+                        body.addView(ovText("🚶  Lopen" + listOfNotNull(mins?.let { " $it min" }, if (m > 0) " ($m m)" else null).joinToString(""), 13f, 0xFFAAAAAA.toInt()).apply {
+                            setPadding(dp(4), dp(6), 0, dp(10))
+                        })
+                        continue
+                    }
+                    body.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) }
+                        val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                            addView(ovPill("${ovModeIcon(mode)} $line".trim(), 0xFF7A1F3D.toInt()))
+                            addView(ovText(listOf(l.optString("description"), l.optString("destination").takeIf { it.isNotEmpty() }?.let { "richting $it" })
+                                .filterNotNull().filter { it.isNotEmpty() }.joinToString(" · "), 13f, 0xFFCCCCCC.toInt()))
+                        })
+                        if (l.optBoolean("cancelled")) addView(ovText("Deze rit vervalt", 13f, 0xFFFF6B6B.toInt(), true))
+                        addView(View(this@MainActivity), LinearLayout.LayoutParams(1, dp(6)))
+                        addView(stopLine(from, true))
+                        val stops = l.optJSONArray("stops") ?: JSONArray()
+                        if (stops.length() > 0) {
+                            val list = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(56), 0, 0, 0) }
+                            for (k in 0 until stops.length()) list.addView(stopLine(stops.getJSONObject(k), false).apply { alpha = 0.75f })
+                            addView(ovText("   ⋮  ${stops.length()} tussenstop" + (if (stops.length() > 1) "s" else "") + "  ▾", 12f, 0xFF4FC3F7.toInt()).apply {
+                                setPadding(dp(4), dp(2), 0, dp(2)); isClickable = true
+                                setOnClickListener { list.visibility = if (list.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+                            })
+                            addView(list)
+                        }
+                        addView(stopLine(to, true))
+                        val dis = l.optJSONArray("disruptions") ?: JSONArray()
+                        for (k in 0 until dis.length()) {
+                            val d = dis.opt(k)
+                            val txt = (d as? JSONObject)?.let { o -> listOf("title", "text", "description", "message").map { o.optString(it) }.firstOrNull { it.isNotEmpty() } } ?: d?.toString().orEmpty()
+                            if (txt.isNotEmpty()) addView(ovText("⚠  $txt", 13f, 0xFFFFB74D.toInt()).apply { setPadding(0, dp(6), 0, 0) })
+                        }
+                    })
+                }
+                j.optDouble("price", 0.0).takeIf { it > 0 }?.let { body.addView(ovText(String.format(NL, "Prijs ongeveer € %.2f", it), 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(10), 0, 0) }) }
+            }
+        }
+    }
+
+    /** Hoofdscherm: Plannen · Mijn routes · Vertrektijden. */
+    private fun showOv() {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(12)) }
+        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(10)) }
+        content.addView(tabs)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            addView(body)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.74).toInt())
+        }
+        content.addView(scroll)
+        val dlg = sheetDialog(content)
+        var seq = 0
+        var stopTimer: (() -> Unit)? = null
+        val names = listOf("plan" to "🧭 Plannen", "routes" to "⭐ Mijn routes", "dep" to "🚏 Vertrektijden")
+        var cur = prefs().getString("ov_tab", "plan") ?: "plan"
+        val chips = names.map { (k, label) ->
+            k to TextView(this).apply {
+                text = label; textSize = 14f; setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+                isClickable = true
+            }
+        }
+        fun paint() = chips.forEach { (k, c) ->
+            val on = k == cur
+            c.setTextColor(if (on) Color.WHITE else 0xFFCCCCCC.toInt())
+            c.background = GradientDrawable().apply { setColor(if (on) 0xFF7A1F3D.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(16).toFloat() }
+        }
+        lateinit var show: (String) -> Unit
+        show = { k ->
+            cur = k; prefs().edit().putString("ov_tab", k).apply(); paint()
+            stopTimer?.invoke(); stopTimer = null
+            body.removeAllViews(); seq++
+            when (k) {
+                "plan" -> ovPlanTab(body, { seq })
+                "routes" -> ovRoutesTab(body, { seq })
+                else -> stopTimer = ovDeparturesTab(body, { seq })
+            }
+        }
+        chips.forEach { (k, c) -> c.setOnClickListener { show(k) }; tabs.addView(c) }
+        dlg.setOnDismissListener { stopTimer?.invoke(); seq++ }
+        dlg.show()
+        show(cur)
+    }
+
+    private fun ovPlanTab(body: LinearLayout, seqNow: () -> Int) {
+        val mySeq = seqNow()
+        var from = OvLoc.from(runCatching { JSONObject(prefs().getString("ov_from", "")!!) }.getOrNull())
+        var to = OvLoc.from(runCatching { JSONObject(prefs().getString("ov_to", "")!!) }.getOrNull())
+        var timing = "now"
+        var time: String? = null
+        fun field(hint: String, init: OvLoc?, onPick: (OvLoc) -> Unit): Pair<EditText, LinearLayout> {
+            val input = EditText(this).apply {
+                this.hint = hint; setHintTextColor(0xFF777777.toInt()); setTextColor(Color.WHITE); setSingleLine(); textSize = 16f
+                setText(init?.label ?: "")
+                background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() }
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
+            val sugg = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(2), dp(6), dp(4)) }
+            var picking = false
+            var q = 0
+            val run = Runnable {
+                val text = input.text.toString().trim()
+                if (text.length < 2 || !input.hasFocus()) { sugg.removeAllViews(); return@Runnable }
+                val my = ++q
+                thread {
+                    val r = runCatching { ovLocations(text) }
+                    runOnUiThread {
+                        if (my != q || mySeq != seqNow()) return@runOnUiThread
+                        sugg.removeAllViews()
+                        val list = r.getOrNull() ?: run { sugg.addView(ovText("Zoeken mislukt: ${r.exceptionOrNull()?.message}", 12f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                        list.take(7).forEach { l ->
+                            sugg.addView(LinearLayout(this).apply {
+                                orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)); isClickable = true
+                                addView(ovText(l.label, 15f))
+                                if (l.sub.isNotEmpty()) addView(ovText(l.sub, 12f, 0xFF999999.toInt()))
+                                setOnClickListener {
+                                    picking = true; input.setText(l.label); input.setSelection(l.label.length); picking = false
+                                    sugg.removeAllViews(); input.clearFocus(); onPick(l)
+                                    (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(input.windowToken, 0)
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            input.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) { if (picking) return; handler.removeCallbacks(run); handler.postDelayed(run, 350) }
+            })
+            return input to sugg
+        }
+        val (fromIn, fromSugg) = field("Van: station, halte of adres", from) { from = it; prefs().edit().putString("ov_from", it.store().toString()).apply() }
+        val (toIn, toSugg) = field("Naar: station, halte of adres", to) { to = it; prefs().edit().putString("ov_to", it.store().toString()).apply() }
+        body.addView(fromIn); body.addView(fromSugg)
+        body.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
+            addView(ovText("⇅  omdraaien", 13f, 0xFF4FC3F7.toInt(), true).apply {
+                setPadding(dp(8), dp(2), dp(8), dp(6)); isClickable = true
+                setOnClickListener {
+                    val a = from; from = to; to = a
+                    fromIn.setText(from?.label ?: ""); toIn.setText(to?.label ?: "")
+                    fromSugg.removeAllViews(); toSugg.removeAllViews()
+                    prefs().edit().putString("ov_from", from?.store()?.toString() ?: "").putString("ov_to", to?.store()?.toString() ?: "").apply()
+                }
+            })
+        })
+        body.addView(toIn); body.addView(toSugg)
+        // Wanneer: nu, vertrek om, aankomst om
+        val whenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(10)) }
+        body.addView(whenRow)
+        val timeBtn = ovPill("", 0xFF3A3A3A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); visibility = View.GONE; isClickable = true }
+        val modes = listOf("now" to "Nu", "departure" to "Vertrek", "arrival" to "Aankomst")
+        val modeChips = modes.map { (k, l) -> k to ovPill(l, 0xFF2A2A2A.toInt()).apply { textSize = 14f; setPadding(dp(12), dp(7), dp(12), dp(7)); isClickable = true } }
+        fun paintWhen() {
+            modeChips.forEach { (k, c) -> c.background = GradientDrawable().apply { setColor(if (k == timing) 0xFF7A1F3D.toInt() else 0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() } }
+            timeBtn.visibility = if (timing == "now") View.GONE else View.VISIBLE
+            timeBtn.text = "🕒 ${time ?: "--:--"}"
+        }
+        modeChips.forEach { (k, c) ->
+            c.setOnClickListener {
+                timing = k
+                if (k != "now" && time == null) {
+                    val t = java.time.LocalTime.now().plusMinutes(15)
+                    time = String.format(NL, "%02d:%02d", t.hour, t.minute / 5 * 5)
+                }
+                paintWhen()
+            }
+            whenRow.addView(c)
+        }
+        whenRow.addView(timeBtn)
+        timeBtn.setOnClickListener {
+            val (h, m) = (time ?: "08:00").split(":").map { it.toInt() }
+            android.app.TimePickerDialog(this, { _, hh, mm -> time = String.format(NL, "%02d:%02d", hh, mm); paintWhen() }, h, m, true).show()
+        }
+        paintWhen()
+        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(sheetRow("🔎   Reis plannen", 0xFF4FC3F7.toInt(), dark = true) {
+            val a = from; val b = to
+            if (a == null || b == null) { Toast.makeText(this, "Kies eerst Van en Naar uit de lijst", Toast.LENGTH_SHORT).show(); return@sheetRow }
+            results.removeAllViews()
+            val status = ovText("Reis plannen bij 9292…", 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(8), 0, dp(8)) }
+            results.addView(status)
+            thread {
+                val r = runCatching {
+                    val started = System.currentTimeMillis()
+                    var id = prefs().getString("ov_planner_id", "")!!.ifEmpty { null }
+                    id = runCatching { ovSaveRoute(id, "Thuisbasis planner", a, b, timing, time) }.getOrElse { if (id != null) ovSaveRoute(null, "Thuisbasis planner", a, b, timing, time) else throw it }
+                    prefs().edit().putString("ov_planner_id", id).apply()
+                    // Wachten tot de koppeling de nieuwe reizen heeft (laatst bijgewerkt na het opslaan)
+                    var route: JSONObject? = null
+                    for (i in 0 until 20) {
+                        Thread.sleep(1_500)
+                        val rt = ovRoutes().firstOrNull { it.optString("route_id") == id } ?: continue
+                        val upd = ovTime(rt.optString("updated"))?.toInstant()?.toEpochMilli() ?: 0L
+                        route = rt
+                        if (upd >= started - 1_000) break
+                    }
+                    id to (route ?: throw IOException("Geen reizen ontvangen"))
+                }
+                runOnUiThread {
+                    if (mySeq != seqNow()) return@runOnUiThread
+                    results.removeAllViews()
+                    val (id, rt) = r.getOrNull() ?: run { results.addView(ovText("Plannen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                    ovShowJourneys(results, rt, id)
+                    results.addView(ovText("☆  Bewaar als vaste route", 14f, 0xFF4FC3F7.toInt(), true).apply {
+                        setPadding(dp(4), dp(10), 0, dp(10)); isClickable = true
+                        setOnClickListener {
+                            val name = EditText(this@MainActivity).apply { setText("${a.label} – ${b.label}"); setTextColor(Color.WHITE) }
+                            SheetAlert(this@MainActivity).setTitle("Naam van de route").setView(name)
+                                .setPositiveButton("Bewaren") { _, _ ->
+                                    val n = name.text.toString().trim().ifEmpty { "${a.label} – ${b.label}" }
+                                    thread {
+                                        val ok = runCatching { ovSaveRoute(null, n, a, b, timing, time) }
+                                        runOnUiThread { Toast.makeText(this@MainActivity, if (ok.isSuccess) "Bewaard onder Mijn routes" else "Bewaren mislukt: ${ok.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show() }
+                                    }
+                                }.setNegativeButton("Annuleren", null).show()
+                        }
+                    })
+                }
+            }
+        })
+        body.addView(results)
+    }
+
+    /** Reizen van een route tonen (eerdere, en dan de komende). */
+    private fun ovShowJourneys(into: LinearLayout, rt: JSONObject, routeId: String) {
+        val target = rt.optString("target_time").takeIf { it.isNotEmpty() && it != "None" && it != "null" }
+        val timing = rt.optString("timing")
+        if (target != null && timing != "now") into.addView(ovText((if (timing == "arrival") "Aankomst uiterlijk " else "Vertrek vanaf ") +
+            ovTime(target)?.let { String.format(NL, "%s %02d:%02d", it.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, NL), it.hour, it.minute) }, 13f, 0xFFAAAAAA.toInt()).apply { setPadding(0, dp(4), 0, dp(6)) })
+        val earlier = rt.optJSONArray("earlier") ?: JSONArray()
+        for (i in 0 until earlier.length()) into.addView(ovJourneyCard(earlier.getJSONObject(i), routeId, "eerder").apply { alpha = 0.7f })
+        val up = rt.optJSONArray("upcoming") ?: JSONArray()
+        if (up.length() == 0) into.addView(ovText("Geen reizen gevonden.", 13f, 0xFFAAAAAA.toInt()))
+        for (i in 0 until up.length()) into.addView(ovJourneyCard(up.getJSONObject(i), routeId))
+        into.addView(ovText("Tik op een reis voor alle stappen, perrons en tussenstops.", 12f, 0xFF777777.toInt()).apply { setPadding(0, dp(4), 0, 0) })
+    }
+
+    private fun ovRoutesTab(body: LinearLayout, seqNow: () -> Int) {
+        val mySeq = seqNow()
+        body.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
+        thread {
+            val r = runCatching { ovRoutes() }
+            runOnUiThread {
+                if (mySeq != seqNow()) return@runOnUiThread
+                body.removeAllViews()
+                val planner = prefs().getString("ov_planner_id", "")
+                val list = r.getOrNull()?.filter { it.optString("route_id") != planner } ?: run {
+                    body.addView(ovText("Ophalen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread
+                }
+                if (list.isEmpty()) {
+                    body.addView(ovText("Nog geen vaste routes. Plan een reis en tik op ☆ Bewaar als vaste route.", 14f, 0xFFAAAAAA.toInt()))
+                    return@runOnUiThread
+                }
+                for (rt in list) {
+                    val id = rt.optString("route_id")
+                    val name = rt.optString("name").removePrefix("9292 ").trim()
+                    val detail = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                    val next = rt.optJSONArray("upcoming")?.optJSONObject(0)
+                    body.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14), dp(12), dp(14), dp(12))
+                        background = GradientDrawable().apply { setColor(0xFF2E1B24.toInt()); cornerRadius = dp(14).toFloat() }
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                        addView(ovText(name, 16f, Color.WHITE, true))
+                        addView(ovText("${rt.optString("from")} → ${rt.optString("to")}", 13f, 0xFFBBBBBB.toInt()))
+                        if (next != null) {
+                            val d = next.optInt("delay_min")
+                            addView(ovText("Volgende: ${ovHm(next.optString("departure_actual"))} → ${ovHm(next.optString("arrival"))}" +
+                                (if (d > 0) "  (+$d)" else "") + (if (next.optBoolean("cancelled")) "  · vervallen" else ""), 14f,
+                                if (d > 0 || next.optBoolean("cancelled")) 0xFFFF8A80.toInt() else 0xFF4FC3F7.toInt(), true).apply { setPadding(0, dp(4), 0, 0) })
+                        }
+                        isClickable = true
+                        setOnClickListener {
+                            if (detail.visibility == View.VISIBLE) { detail.visibility = View.GONE; return@setOnClickListener }
+                            detail.removeAllViews(); ovShowJourneys(detail, rt, id); detail.visibility = View.VISIBLE
+                        }
+                        setOnLongClickListener {
+                            SheetAlert(this@MainActivity).setTitle(name).setMessage("Deze route verwijderen uit 9292?")
+                                .setPositiveButton("Verwijderen") { _, _ ->
+                                    thread {
+                                        val ok = runCatching { haStats().ws(JSONObject().put("type", "ov_9292/delete_route").put("route_id", id)) }
+                                        runOnUiThread {
+                                            if (ok.isFailure) Toast.makeText(this@MainActivity, "Verwijderen mislukt", Toast.LENGTH_SHORT).show()
+                                            else if (mySeq == seqNow()) { body.removeAllViews(); ovRoutesTab(body, seqNow) }
+                                        }
+                                    }
+                                }.setNegativeButton("Annuleren", null).show()
+                            true
+                        }
+                    })
+                    body.addView(detail)
+                }
+                body.addView(ovText("Tik op een route voor de komende reizen; ingedrukt houden = verwijderen.", 12f, 0xFF777777.toInt()).apply { setPadding(0, dp(6), 0, 0) })
+            }
+        }
+    }
+
+    // ---------- Vertrektijden per halte (OVapi: bus, tram, metro, veer) ----------
+
+    private class OvStop(val code: String, val name: String, val town: String, val lat: Double, val lon: Double)
+    @Volatile private var ovStopsCache: List<OvStop>? = null
+
+    private fun ovGet(path: String): String {
+        val c = java.net.URL("http://v0.ovapi.nl$path").openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 10_000; c.readTimeout = 30_000
+        c.setRequestProperty("User-Agent", "Thuisbasis (prive)")
+        c.setRequestProperty("Accept-Encoding", "gzip")
+        if (c.responseCode !in 200..299) throw IOException("OVapi gaf ${c.responseCode}")
+        val stream = if (c.contentEncoding == "gzip") java.util.zip.GZIPInputStream(c.inputStream) else c.inputStream
+        return stream.bufferedReader().use { it.readText() }
+    }
+
+    /** Alle haltes (stopareas) van OVapi; een week bewaard op het toestel. */
+    private fun ovStops(): List<OvStop> {
+        ovStopsCache?.let { return it }
+        val f = java.io.File(filesDir, "ovapi_stopareas.json")
+        val text = if (f.exists() && System.currentTimeMillis() - f.lastModified() < 7 * 86_400_000L) f.readText()
+            else ovGet("/stopareacode/").also { f.writeText(it) }
+        val o = JSONObject(text)
+        val out = ArrayList<OvStop>(o.length())
+        for (k in o.keys()) {
+            val s = o.optJSONObject(k) ?: continue
+            val name = s.optString("TimingPointName")
+            if (name.isEmpty()) continue
+            out.add(OvStop(k, name, s.optString("TimingPointTown"), s.optDouble("Latitude", 0.0), s.optDouble("Longitude", 0.0)))
+        }
+        // Dezelfde halte komt per richting vaak dubbel voor: samenvoegen op naam + plaats
+        val merged = out.groupBy { (it.town + "|" + it.name).lowercase(NL) }.map { it.value.first() }
+        ovStopsCache = merged
+        return merged
+    }
+    /** Alle codes met dezelfde naam en plaats (beide richtingen van een halte). */
+    private fun ovStopsSameName(s: OvStop): List<String> {
+        val f = java.io.File(filesDir, "ovapi_stopareas.json")
+        return runCatching {
+            val o = JSONObject(f.readText())
+            o.keys().asSequence().filter { c -> o.optJSONObject(c)?.let { it.optString("TimingPointName") == s.name && it.optString("TimingPointTown") == s.town } == true }.toList()
+        }.getOrDefault(listOf(s.code)).ifEmpty { listOf(s.code) }.take(8)
+    }
+
+    private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String)
+
+    private fun ovDepartures(codes: List<String>): List<OvPass> {
+        val o = JSONObject(ovGet("/stopareacode/" + codes.joinToString(",")))
+        val out = ArrayList<OvPass>()
+        fun t(s: String) = runCatching { java.time.LocalDateTime.parse(s) }.getOrNull()
+        for (area in o.keys()) {
+            val a = o.optJSONObject(area) ?: continue
+            for (tpc in a.keys()) {
+                val passes = a.optJSONObject(tpc)?.optJSONObject("Passes") ?: continue
+                for (pk in passes.keys()) {
+                    val p = passes.optJSONObject(pk) ?: continue
+                    val st = p.optString("TripStopStatus")
+                    if (st == "PASSED" || st == "ARRIVED" && p.optString("TargetDepartureTime").isEmpty()) continue
+                    out.add(OvPass(p.optString("LinePublicNumber"), p.optString("DestinationName50"), p.optString("TransportType"),
+                        t(p.optString("TargetDepartureTime")), t(p.optString("ExpectedDepartureTime")), st, p.optString("OperatorCode")))
+                }
+            }
+        }
+        val now = java.time.LocalDateTime.now().minusMinutes(1)
+        return out.filter { (it.expected ?: it.planned)?.isAfter(now) == true }.sortedBy { it.expected ?: it.planned }
+    }
+
+    /** Geeft een functie terug die het automatisch verversen stopt. */
+    private fun ovDeparturesTab(body: LinearLayout, seqNow: () -> Int): () -> Unit {
+        val mySeq = seqNow()
+        var stopped = false
+        var refresh: Runnable? = null
+        val stop = { stopped = true; refresh?.let { handler.removeCallbacks(it) }; Unit }
+        val input = EditText(this).apply {
+            hint = "Zoek een halte (bijv. Amersfoort Centraal)"; setHintTextColor(0xFF777777.toInt()); setTextColor(Color.WHITE); setSingleLine(); textSize = 16f
+            background = GradientDrawable().apply { setColor(0xFF2A2A2A.toInt()); cornerRadius = dp(14).toFloat() }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        body.addView(input)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
+        body.addView(list)
+        fun favs(): MutableList<JSONObject> = runCatching { JSONArray(prefs().getString("ov_fav_stops", "[]")) }.getOrDefault(JSONArray())
+            .let { a -> (0 until a.length()).map { a.getJSONObject(it) }.toMutableList() }
+        fun saveFavs(l: List<JSONObject>) = prefs().edit().putString("ov_fav_stops", JSONArray(l).toString()).apply()
+        lateinit var showHome: () -> Unit
+        fun stopRow(s: OvStop, star: Boolean, onClick: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(10), dp(12), dp(10)); isClickable = true
+            background = GradientDrawable().apply { setColor(0xFF262626.toInt()); cornerRadius = dp(12).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+            addView(ovText((if (star) "★  " else "🚏  ") + s.name, 15f, Color.WHITE, true))
+            if (s.town.isNotEmpty()) addView(ovText(s.town, 12f, 0xFF999999.toInt()))
+            setOnClickListener { onClick() }
+        }
+        fun showStop(s: OvStop) {
+            refresh?.let { handler.removeCallbacks(it) }
+            list.removeAllViews()
+            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            head.addView(ovText("‹", 26f, 0xFF4FC3F7.toInt(), true).apply { setPadding(dp(4), 0, dp(12), 0); isClickable = true; setOnClickListener { showHome() } })
+            head.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(ovText(s.name, 18f, Color.WHITE, true)); addView(ovText(s.town, 12f, 0xFF999999.toInt()))
+            })
+            val isFav = favs().any { it.optString("name") == s.name && it.optString("town") == s.town }
+            head.addView(ovText(if (isFav) "★" else "☆", 26f, 0xFFFFD54F.toInt()).apply {
+                setPadding(dp(12), 0, dp(4), 0); isClickable = true
+                setOnClickListener {
+                    val f = favs()
+                    if (f.removeAll { it.optString("name") == s.name && it.optString("town") == s.town }) { text = "☆" }
+                    else { f.add(JSONObject().put("code", s.code).put("name", s.name).put("town", s.town).put("lat", s.lat).put("lon", s.lon)); text = "★" }
+                    saveFavs(f)
+                }
+            })
+            list.addView(head)
+            val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, 0) }
+            list.addView(rows)
+            rows.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
+            val r = object : Runnable {
+                override fun run() {
+                    if (stopped || mySeq != seqNow()) return
+                    thread {
+                        val res = runCatching { ovDepartures(ovStopsSameName(s)) }
+                        runOnUiThread {
+                            if (stopped || mySeq != seqNow() || rows.parent == null) return@runOnUiThread
+                            rows.removeAllViews()
+                            val ps = res.getOrNull() ?: run { rows.addView(ovText("Ophalen mislukt: ${res.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                            if (ps.isEmpty()) rows.addView(ovText("Geen vertrekken in de komende tijd.", 13f, 0xFFAAAAAA.toInt()))
+                            val now = java.time.LocalDateTime.now()
+                            ps.take(40).forEach { p ->
+                                val t = p.expected ?: p.planned
+                                val late = if (p.planned != null && p.expected != null) java.time.Duration.between(p.planned, p.expected).toMinutes() else 0L
+                                val mins = t?.let { java.time.Duration.between(now, it).toMinutes() } ?: 0L
+                                val cancelled = p.status == "CANCEL"
+                                rows.addView(LinearLayout(this@MainActivity).apply {
+                                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                                    addView(ovPill("${ovModeIcon(p.type)} ${p.line}".trim(), 0xFF7A1F3D.toInt()).apply { minWidth = dp(70) })
+                                    addView(LinearLayout(this@MainActivity).apply {
+                                        orientation = LinearLayout.VERTICAL
+                                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                        addView(ovText(p.dest, 15f, if (cancelled) 0xFF888888.toInt() else Color.WHITE).apply {
+                                            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                                            if (cancelled) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
+                                        })
+                                        addView(ovText(listOfNotNull(p.planned?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) },
+                                            if (late > 0) "+$late min" else null, if (cancelled) "vervalt" else null, p.operator.takeIf { it.isNotEmpty() }).joinToString(" · "),
+                                            12f, if (late > 0 || cancelled) 0xFFFF8A80.toInt() else 0xFF999999.toInt()))
+                                    })
+                                    addView(ovText(when { cancelled -> "–"; mins <= 0 -> "nu"; mins < 60 -> "$mins min"; else -> String.format(NL, "%02d:%02d", t!!.hour, t.minute) },
+                                        16f, if (p.status == "DRIVING" || p.status == "ARRIVED") 0xFF69F0AE.toInt() else Color.WHITE, true))
+                                })
+                            }
+                            rows.addView(ovText("🟢 = rijdt al (live) · ververst elke 30 s · bron: OVapi (bus, tram, metro, veer; geen treinen)", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+                        }
+                    }
+                    handler.postDelayed(this, 30_000)
+                }
+            }
+            refresh = r
+            handler.post(r)
+        }
+        showHome = {
+            refresh?.let { handler.removeCallbacks(it) }
+            list.removeAllViews()
+            val f = favs()
+            if (f.isNotEmpty()) {
+                list.addView(ovText("FAVORIETEN", 12f, 0xFF999999.toInt(), true).apply { letterSpacing = 0.06f; setPadding(dp(2), dp(4), 0, dp(6)) })
+                f.forEach { o -> val s = OvStop(o.optString("code"), o.optString("name"), o.optString("town"), o.optDouble("lat"), o.optDouble("lon")); list.addView(stopRow(s, true) { showStop(s) }) }
+            }
+            list.addView(ovText("📍  Haltes in de buurt", 15f, 0xFF4FC3F7.toInt(), true).apply {
+                setPadding(dp(4), dp(10), 0, dp(10)); isClickable = true
+                setOnClickListener {
+                    if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                        checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION), REQ_LOCATION)
+                        Toast.makeText(this@MainActivity, "Geef toegang tot je locatie en tik nog eens", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val lm = getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+                    val loc = listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.PASSIVE_PROVIDER)
+                        .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }.maxByOrNull { it.time }
+                    if (loc == null) { Toast.makeText(this@MainActivity, "Locatie nog niet bekend; open even Maps en probeer opnieuw", Toast.LENGTH_LONG).show(); return@setOnClickListener }
+                    text = "📍  Haltes zoeken…"
+                    thread {
+                        val r = runCatching {
+                            ovStops().map { s ->
+                                val d = FloatArray(1); android.location.Location.distanceBetween(loc.latitude, loc.longitude, s.lat, s.lon, d); s to d[0]
+                            }.sortedBy { it.second }.take(12)
+                        }
+                        runOnUiThread {
+                            if (mySeq != seqNow()) return@runOnUiThread
+                            text = "📍  Haltes in de buurt"
+                            val near = r.getOrNull() ?: run { Toast.makeText(this@MainActivity, "Mislukt: ${r.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                            val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                            near.forEach { (s, d) -> box.addView(stopRow(OvStop(s.code, s.name, "${s.town} · ${d.toInt()} m", s.lat, s.lon), false) { showStop(s) }) }
+                            list.addView(box, list.indexOfChild(this) + 1)
+                        }
+                    }
+                }
+            })
+            list.addView(ovText("Typ een haltenaam om te zoeken. Tik op ☆ bij een halte om hem hier te bewaren.", 12f, 0xFF777777.toInt()).apply { setPadding(dp(4), dp(4), 0, 0) })
+        }
+        val search = Runnable {
+            val q = input.text.toString().trim()
+            if (q.length < 2) { showHome(); return@Runnable }
+            refresh?.let { handler.removeCallbacks(it) }
+            list.removeAllViews(); list.addView(ovText("Zoeken…", 13f, 0xFF888888.toInt()))
+            thread {
+                val r = runCatching {
+                    val words = q.lowercase(NL).split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    ovStops().filter { s -> val hay = (s.town + " " + s.name).lowercase(NL); words.all { it in hay } }
+                        .sortedWith(compareBy({ !it.name.lowercase(NL).startsWith(words.first()) && !it.town.lowercase(NL).startsWith(words.first()) }, { it.name.length })).take(30)
+                }
+                runOnUiThread {
+                    if (mySeq != seqNow() || input.text.toString().trim() != q) return@runOnUiThread
+                    list.removeAllViews()
+                    val found = r.getOrNull() ?: run { list.addView(ovText("Haltes ophalen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                    if (found.isEmpty()) list.addView(ovText("Geen halte gevonden.", 13f, 0xFFAAAAAA.toInt()))
+                    found.forEach { s -> list.addView(stopRow(s, false) { showStop(s) }) }
+                }
+            }
+        }
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) { handler.removeCallbacks(search); handler.postDelayed(search, 400) }
+        })
+        showHome()
+        return { stop(); handler.removeCallbacks(search) }
+    }
+
     private fun sheetDialog(content: View): Dialog {
         val dialog = sheet()
         // Omlaag vegen sluit het blad (zoals bij de andere bladen); de lijst erin scrollt eerst zelf
