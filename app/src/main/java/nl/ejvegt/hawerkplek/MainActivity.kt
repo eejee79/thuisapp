@@ -10699,7 +10699,8 @@ class MainActivity : Activity() {
                     val mode = l.optString("mode")
                     if (mode.equals("Walking", true)) { addView(ovText("🚶", 14f).apply { setPadding(0, 0, dp(6), 0) }); continue }
                     val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
-                    addView(ovModePill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) ovTrainLabel(line) else line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
+                    // In de lijst alleen lijnnummers (IC19, S45); het ritnummer staat in de details
+                    addView(ovModePill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) (nsLineFor(line) ?: "") else line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
                 }
             })
         })
@@ -11227,7 +11228,9 @@ class MainActivity : Activity() {
             val newId = r.optString("id")
             prefs().edit().putString("ov_planner_id", newId).apply()
             if (r.optBoolean("error")) throw IOException("9292 kon deze reis niet plannen")
-            return newId to ovRouteJson(r)
+            val out = ovRouteJson(r)
+            ovLearnLines(out)
+            return newId to out
         }
         body.addView(sheetRow("🔎   Reis plannen", 0xFF4FC3F7.toInt(), dark = true) {
             val a = from; val b = to
@@ -11769,6 +11772,20 @@ class MainActivity : Activity() {
         }
         line?.let { nsRememberLine(nr, it) }
         return line
+    }
+    /** Lijnnummers leren voor alle treinen in deze reizen (één NS-verzoek per nog onbekende treinserie). */
+    private fun ovLearnLines(rt: JSONObject) {
+        if (nsKey().isEmpty()) return
+        val nrs = LinkedHashMap<String, String>()
+        for (key in listOf("upcoming", "earlier")) {
+            val arr = rt.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                val legs = arr.optJSONObject(i)?.optJSONArray("legs") ?: continue
+                for (k in 0 until legs.length()) legs.optJSONObject(k)?.takeIf { ovModeLogo(it.optString("mode")) == R.drawable.logo_ns }
+                    ?.optString("line")?.takeIf { it.isNotEmpty() && nsLineFor(it) == null }?.let { nrs.putIfAbsent(nsSeries(it), it) }
+            }
+        }
+        nrs.values.take(8).forEach { runCatching { nsLearnLine(it) } }
     }
     /** Wat je bij een trein laat zien: lijnnummer (IC17) als bekend, anders het treinnummer. */
     private fun ovTrainLabel(nr: String) = nsLineFor(nr) ?: nr
