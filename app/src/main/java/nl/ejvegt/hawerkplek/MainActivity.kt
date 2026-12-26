@@ -10654,8 +10654,24 @@ class MainActivity : Activity() {
                     if (mode.equals("Walking", true)) {
                         val mins = ovTime(from?.optString("time"))?.let { a -> ovTime(to?.optString("time"))?.let { b -> java.time.Duration.between(a, b).toMinutes() } }
                         val m = l.optInt("distance_m")
-                        body.addView(ovText("🚶  Lopen" + listOfNotNull(mins?.let { " $it min" }, if (m > 0) " ($m m)" else null).joinToString(""), 13f, 0xFFAAAAAA.toInt()).apply {
-                            setPadding(dp(4), dp(6), 0, dp(10))
+                        val fl = from?.optJSONArray("latlong"); val tl = to?.optJSONArray("latlong")
+                        body.addView(LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(4), dp(4), 0, dp(8))
+                            addView(ovText("🚶  Lopen" + listOfNotNull(mins?.let { " $it min" }, if (m > 0) " ($m m)" else null).joinToString(""), 13f, 0xFFAAAAAA.toInt()).apply {
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            })
+                            // Looproute in Google Maps (lopen, van punt A naar B)
+                            if (fl != null && tl != null && fl.length() >= 2 && tl.length() >= 2) addView(ovText("🗺  Looproute", 13f, 0xFF4FC3F7.toInt(), true).apply {
+                                setPadding(dp(12), dp(8), dp(12), dp(8)); isClickable = true
+                                background = GradientDrawable().apply { setColor(0xFF1E2A33.toInt()); cornerRadius = dp(14).toFloat() }
+                                setOnClickListener {
+                                    val url = "https://www.google.com/maps/dir/?api=1&origin=${fl.optDouble(0)},${fl.optDouble(1)}" +
+                                        "&destination=${tl.optDouble(0)},${tl.optDouble(1)}&travelmode=walking"
+                                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage("com.google.android.apps.maps")) }
+                                        .onFailure { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
+                                }
+                            })
                         })
                         continue
                     }
