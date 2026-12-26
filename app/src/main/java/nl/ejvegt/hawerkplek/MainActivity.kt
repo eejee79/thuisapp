@@ -10538,7 +10538,7 @@ class MainActivity : Activity() {
     private fun ovPrefExcl(): Set<String> = prefs().getString("ov_pref_excl", "")!!.split(',').filter { it.isNotBlank() }.toSet()
     private fun ovPrefMaxTr(): Int = prefs().getInt("ov_pref_maxtr", -1)
     private fun ovModeGroup(mode: String) = when (mode.lowercase()) {
-        "fasttrain", "train", "sprinter", "intercity", "rail" -> "train"; "bus" -> "bus"; "tram" -> "tram"
+        "fasttrain", "slowtrain", "train", "sprinter", "intercity", "rail", "highspeedtrain" -> "train"; "bus" -> "bus"; "tram" -> "tram"
         "subway", "metro" -> "metro"; "ferry", "boat" -> "ferry"; else -> "other"
     }
     private fun ovFitsPrefs(j: JSONObject): Boolean {
@@ -10620,14 +10620,14 @@ class MainActivity : Activity() {
     }.getOrNull()
     private fun ovHm(iso: String?) = ovTime(iso)?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) } ?: "–"
     private fun ovModeIcon(mode: String) = when (mode.lowercase()) {
-        "fasttrain", "train", "sprinter", "intercity", "rail" -> "🚆"
+        "fasttrain", "slowtrain", "train", "sprinter", "intercity", "rail", "highspeedtrain" -> "🚆"
         "bus" -> "🚌"; "tram" -> "🚊"; "subway", "metro" -> "🚇"; "ferry", "boat" -> "⛴"
         "walking", "walk" -> "🚶"; "bike", "cycling" -> "🚲"; "ondemand", "on_demand", "taxi" -> "🚕"
         else -> "•"
     }
     /** Logo bij een soort vervoer: NS-logo voor treinen, blauwe bustegel voor bussen; anders null. */
     private fun ovModeLogo(mode: String): Int? = when (mode.lowercase()) {
-        "fasttrain", "train", "sprinter", "intercity", "rail" -> R.drawable.logo_ns
+        "fasttrain", "slowtrain", "train", "sprinter", "intercity", "rail", "highspeedtrain" -> R.drawable.logo_ns
         "bus" -> R.drawable.ic_bus_badge
         "tram" -> R.drawable.ic_tram_badge
         "subway", "metro" -> R.drawable.ic_metro_badge
@@ -10699,7 +10699,7 @@ class MainActivity : Activity() {
                     val mode = l.optString("mode")
                     if (mode.equals("Walking", true)) { addView(ovText("🚶", 14f).apply { setPadding(0, 0, dp(6), 0) }); continue }
                     val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
-                    addView(ovModePill(mode, line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
+                    addView(ovModePill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) ovTrainLabel(line) else line, if (l.optBoolean("cancelled")) 0xFF5A2A2A.toInt() else 0xFF3A3A3A.toInt()))
                 }
             })
         })
@@ -10721,7 +10721,13 @@ class MainActivity : Activity() {
         })
         dlg.show()
         thread {
-            val r = runCatching { haStats().ws(JSONObject().put("type", "ov_9292/journey").put("journey_id", journeyId).put("route_id", routeId)).optJSONObject("result") }
+            val r = runCatching {
+                val j = haStats().ws(JSONObject().put("type", "ov_9292/journey").put("journey_id", journeyId).put("route_id", routeId)).optJSONObject("result")
+                // Lijnnummers van de treinen (IC17, S3…) opzoeken bij NS
+                val lg = j?.optJSONArray("legs")
+                for (i in 0 until (lg?.length() ?: 0)) lg!!.optJSONObject(i)?.takeIf { ovModeLogo(it.optString("mode")) == R.drawable.logo_ns }?.let { nsLearnLine(it.optString("line")) }
+                j
+            }
             runOnUiThread {
                 body.removeAllViews()
                 val j = r.getOrNull() ?: run { body.addView(ovText("Kon de reis niet ophalen: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
@@ -10773,8 +10779,10 @@ class MainActivity : Activity() {
                         val line = l.optString("line").takeIf { it.isNotEmpty() && it != "null" } ?: ""
                         addView(LinearLayout(this@MainActivity).apply {
                             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                            addView(ovModePill(mode, line, 0xFF7A1F3D.toInt(), big = true))
-                            addView(ovText(listOf(l.optString("description"), l.optString("destination").takeIf { it.isNotEmpty() }?.let { "richting $it" })
+                            addView(ovModePill(mode, if (ovModeLogo(mode) == R.drawable.logo_ns) ovTrainLabel(line) else line, 0xFF7A1F3D.toInt(), big = true))
+                            addView(ovText(listOf(l.optString("description"),
+                                l.optString("line").takeIf { ovModeLogo(mode) == R.drawable.logo_ns && nsLineFor(it) != null }?.let { "rit $it" },
+                                l.optString("destination").takeIf { it.isNotEmpty() }?.let { "richting $it" })
                                 .filterNotNull().filter { it.isNotEmpty() }.joinToString(" · "), 13f, 0xFFCCCCCC.toInt()))
                         })
                         if (l.optBoolean("cancelled")) addView(ovText("Deze rit vervalt", 13f, 0xFFFF6B6B.toInt(), true))
@@ -11722,6 +11730,49 @@ class MainActivity : Activity() {
         return out
     }
 
+    // ---------- Lijnnummers van treinen (sinds dienstregeling 2027, bijv. IC17, S3) ----------
+    private val NS_LINE_RX = Regex("^(IC|ICD|ICE|S|SPR|RE|IR|ST|EST|ES|NS|L|RS)\\s?\\d{1,3}[a-zA-Z]?$")
+    /** Zoek een lijnnummer in een NS-object (velden op 1–2 niveaus diep). */
+    private fun nsLineFrom(o: JSONObject?, depth: Int = 0): String? {
+        if (o == null) return null
+        for (k in listOf("lineNumber", "lijnnummer", "lineName", "line", "displayName", "publicLineNumber", "linePublicNumber"))
+            o.optString(k).trim().takeIf { NS_LINE_RX.matches(it) }?.let { return it.replace(" ", "") }
+        for (k in o.keys()) {
+            val v = o.opt(k)
+            if (v is String && NS_LINE_RX.matches(v.trim())) return v.trim().replace(" ", "")
+            if (v is JSONObject && depth < 2) nsLineFrom(v, depth + 1)?.let { return it }
+        }
+        return null
+    }
+    private fun nsSeries(nr: String) = nr.filter { it.isDigit() }.let { if (it.length >= 3) it.dropLast(2) else it }
+    private fun nsLineCache(): JSONObject = runCatching { JSONObject(prefs().getString("ns_line_series", "{}")!!) }.getOrDefault(JSONObject())
+    private fun nsRememberLine(nr: String, line: String) {
+        val c = nsLineCache(); if (c.optString(nsSeries(nr)) == line) return
+        c.put(nsSeries(nr), line); prefs().edit().putString("ns_line_series", c.toString()).apply()
+    }
+    /** Lijnnummer bij een treinnummer (geleerd uit eerdere NS-gegevens), anders null. */
+    private fun nsLineFor(nr: String): String? = nsLineCache().optString(nsSeries(nr)).takeIf { it.isNotEmpty() }
+    /** Lijnnummer opzoeken bij NS (één verzoek) en onthouden. */
+    private fun nsLearnLine(nr: String): String? {
+        nsLineFor(nr)?.let { return it }
+        if (nsKey().isEmpty()) return null
+        val o = runCatching { nsGet("/reisinformatie-api/api/v2/journey?train=${Uri.encode(nr)}") }.getOrNull() ?: return null
+        val pl = o.optJSONObject("payload")
+        var line = nsLineFrom(pl?.optJSONObject("productNumbers")) ?: nsLineFrom(pl)
+        if (line == null) {
+            val stops = pl?.optJSONArray("stops")
+            for (i in 0 until (stops?.length() ?: 0)) {
+                val st = stops!!.optJSONObject(i)
+                line = nsLineFrom(st?.optJSONArray("departures")?.optJSONObject(0)?.optJSONObject("product")) ?: nsLineFrom(st?.optJSONArray("departures")?.optJSONObject(0))
+                if (line != null) break
+            }
+        }
+        line?.let { nsRememberLine(nr, it) }
+        return line
+    }
+    /** Wat je bij een trein laat zien: lijnnummer (IC17) als bekend, anders het treinnummer. */
+    private fun ovTrainLabel(nr: String) = nsLineFor(nr) ?: nr
+
     /** Vertrekkende treinen van een station. */
     private fun nsDepartures(code: String): List<OvPass> {
         val arr = nsGet("/reisinformatie-api/api/v2/departures?station=${Uri.encode(code)}&maxJourneys=40")
@@ -11735,7 +11786,9 @@ class MainActivity : Activity() {
             val msgs = d.optJSONArray("messages")
             val note = (0 until (msgs?.length() ?: 0)).joinToString(" · ") { msgs!!.getJSONObject(it).optString("message") }
             val number = prod?.optString("number")?.takeIf { it.isNotEmpty() } ?: d.optString("name").filter { it.isDigit() }
-            OvPass(listOf(cat, number).filter { it.isNotEmpty() }.joinToString(" "), d.optString("direction"), "TRAIN", nsTime(d.optString("plannedDateTime")), nsTime(d.optString("actualDateTime")),
+            val lineName = nsLineFrom(prod) ?: nsLineFrom(d)
+            if (lineName != null && number.isNotEmpty()) nsRememberLine(number, lineName)
+            OvPass(lineName ?: listOf(cat, number).filter { it.isNotEmpty() }.joinToString(" "), d.optString("direction"), "TRAIN", nsTime(d.optString("plannedDateTime")), nsTime(d.optString("actualDateTime")),
                 if (d.optBoolean("cancelled")) "CANCEL" else d.optString("departureStatus"), prod?.optString("operatorName") ?: "NS",
                 "ns:" + (prod?.optString("number") ?: d.optString("name").filter { it.isDigit() }), code,
                 if (track.isEmpty()) "" else (if (trackChanged) "spoor $track (gewijzigd)" else "spoor $track"), note)
