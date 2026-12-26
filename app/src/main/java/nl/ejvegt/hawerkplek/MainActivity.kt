@@ -11012,7 +11012,79 @@ class MainActivity : Activity() {
             val d = FloatArray(1); android.location.Location.distanceBetween(lat, lon, la, lo, d)
             val codes = g.flatMap { it.codes }.distinct()
             OvStop(codes.firstOrNull() ?: "", g.first().name, g.firstOrNull { it.town.isNotEmpty() }?.town ?: "", la, lo, codes) to d[0]
-        }.filter { it.first.codes.isNotEmpty() }.sortedBy { it.second }.take(15)
+        }.filter { it.first.codes.isNotEmpty() }.sortedBy { it.second }.take(10)
+    }
+
+    /** Eén rit (OVapi): alle haltes met tijden, live waar de bus/tram nu is; ververst elke 30 s. */
+    private fun showOvRide(p: OvPass, fromStop: String) {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(16)) }
+        content.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(ovPill("${ovModeIcon(p.type)} ${p.line}".trim(), 0xFF7A1F3D.toInt()).apply { textSize = 16f })
+            addView(ovText("richting ${p.dest}", 16f, Color.WHITE, true).apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        })
+        if (p.operator.isNotEmpty()) content.addView(ovText(p.operator, 12f, 0xFF999999.toInt()).apply { setPadding(0, dp(4), 0, dp(8)) })
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(body)
+        body.addView(ovText("Laden…", 13f, 0xFF888888.toInt()))
+        val dlg = sheetDialog(ScrollView(this).apply {
+            addView(content)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.8).toInt())
+        })
+        var open = true
+        fun t(x: String) = runCatching { java.time.LocalDateTime.parse(x) }.getOrNull()
+        val tick = object : Runnable {
+            override fun run() {
+                if (!open) return
+                thread {
+                    val r = runCatching {
+                        val o = JSONObject(ovGet("/journey/" + Uri.encode(p.journey)))
+                        val j = o.optJSONObject(p.journey) ?: o.keys().asSequence().firstOrNull()?.let { o.optJSONObject(it) } ?: JSONObject()
+                        val st = j.optJSONObject("Stops") ?: JSONObject()
+                        st.keys().asSequence().mapNotNull { k -> st.optJSONObject(k)?.let { (k.toIntOrNull() ?: it.optInt("UserStopOrderNumber")) to it } }.sortedBy { it.first }.map { it.second }.toList()
+                    }
+                    runOnUiThread {
+                        if (!open) return@runOnUiThread
+                        body.removeAllViews()
+                        val stops = r.getOrNull() ?: run { body.addView(ovText("Rit ophalen mislukt: ${r.exceptionOrNull()?.message}", 13f, 0xFFFF6B6B.toInt())); return@runOnUiThread }
+                        if (stops.isEmpty()) { body.addView(ovText("Geen haltes bekend voor deze rit.", 13f, 0xFFAAAAAA.toInt())); return@runOnUiThread }
+                        // Waar is het voertuig? Laatste halte met status PASSED/ARRIVED
+                        val lastPassed = stops.indexOfLast { it.optString("TripStopStatus") == "PASSED" || it.optString("TripStopStatus") == "ARRIVED" }
+                        stops.forEachIndexed { i, x ->
+                            val status = x.optString("TripStopStatus")
+                            val planned = t(x.optString("TargetDepartureTime").ifEmpty { x.optString("TargetArrivalTime") })
+                            val expected = t(x.optString("ExpectedDepartureTime").ifEmpty { x.optString("ExpectedArrivalTime") }) ?: planned
+                            val late = if (planned != null && expected != null) java.time.Duration.between(planned, expected).toMinutes() else 0L
+                            val passed = i <= lastPassed && status != "ARRIVED"
+                            val here = x.optString("TimingPointName") == fromStop
+                            body.addView(LinearLayout(this).apply {
+                                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(6), dp(7), dp(6), dp(7))
+                                if (here) background = GradientDrawable().apply { setColor(0xFF3A2430.toInt()); cornerRadius = dp(10).toFloat() }
+                                alpha = if (passed) 0.45f else 1f
+                                // tijdlijn-bolletje: groen = hier is hij nu
+                                addView(ovText(when { i == lastPassed -> "🟢"; passed -> "●"; else -> "○" }, 12f, if (passed) 0xFF888888.toInt() else 0xFF4FC3F7.toInt()).apply { minWidth = dp(26) })
+                                addView(ovText(expected?.let { String.format(NL, "%02d:%02d", it.hour, it.minute) } ?: "–", 15f,
+                                    if (late > 0) 0xFFFF6B6B.toInt() else Color.WHITE, true).apply { minWidth = dp(58) })
+                                addView(LinearLayout(this@MainActivity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                                    addView(ovText(x.optString("TimingPointName"), 15f, Color.WHITE, here))
+                                    val sub = listOfNotNull(x.optString("TimingPointTown").takeIf { it.isNotEmpty() }, if (late > 0) "+$late min" else null,
+                                        if (status == "CANCEL") "vervalt" else null).joinToString(" · ")
+                                    if (sub.isNotEmpty()) addView(ovText(sub, 12f, if (late > 0 || status == "CANCEL") 0xFFFF8A80.toInt() else 0xFF999999.toInt()))
+                                })
+                            })
+                        }
+                        body.addView(ovText("🟢 = hier is hij nu · ververst elke 30 s", 11f, 0xFF777777.toInt()).apply { setPadding(0, dp(8), 0, 0) })
+                    }
+                }
+                handler.postDelayed(this, 30_000)
+            }
+        }
+        dlg.setOnDismissListener { open = false; handler.removeCallbacks(tick) }
+        dlg.show()
+        handler.post(tick)
     }
 
     /** TPC's van een halte; bij een oude favoriet (alleen naam) opzoeken in de lijst. */
@@ -11020,7 +11092,7 @@ class MainActivity : Activity() {
         if (s.codes.any { c -> c.isNotEmpty() && c.all { it.isDigit() } }) s.codes
         else ovStops().firstOrNull { it.name == s.name && it.town == s.town }?.codes ?: s.codes
 
-    private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String)
+    private class OvPass(val line: String, val dest: String, val type: String, val planned: java.time.LocalDateTime?, val expected: java.time.LocalDateTime?, val status: String, val operator: String, val journey: String = "", val stopName: String = "")
 
     /** Vertrekken van een of meer haltepunten (TPC's). */
     private fun ovDepartures(codes: List<String>): List<OvPass> {
@@ -11033,7 +11105,8 @@ class MainActivity : Activity() {
                     val st = p.optString("TripStopStatus")
                     if (st == "PASSED") continue
                     out.add(OvPass(p.optString("LinePublicNumber"), p.optString("DestinationName50"), p.optString("TransportType"),
-                        t(p.optString("TargetDepartureTime")), t(p.optString("ExpectedDepartureTime")), st, p.optString("OperatorCode")))
+                        t(p.optString("TargetDepartureTime")), t(p.optString("ExpectedDepartureTime")), st, p.optString("OperatorCode"),
+                        pk, p.optString("TimingPointName")))
                 }
                 return
             }
@@ -11115,6 +11188,7 @@ class MainActivity : Activity() {
                                 rows.addView(LinearLayout(this@MainActivity).apply {
                                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                                     setPadding(dp(4), dp(8), dp(4), dp(8))
+                                    if (p.journey.isNotEmpty()) { isClickable = true; setOnClickListener { showOvRide(p, s.name) } }
                                     addView(ovPill("${ovModeIcon(p.type)} ${p.line}".trim(), 0xFF7A1F3D.toInt()).apply { minWidth = dp(70) })
                                     addView(LinearLayout(this@MainActivity).apply {
                                         orientation = LinearLayout.VERTICAL
