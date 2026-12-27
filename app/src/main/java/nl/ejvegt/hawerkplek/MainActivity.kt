@@ -9180,7 +9180,7 @@ class MainActivity : Activity() {
                         val a = r.getOrNull() ?: run { note("Mislukt: ${r.exceptionOrNull()?.message}"); return }
                         val items = (0 until minOf(a.length(), 18)).map { a.getJSONObject(it) }
                         if (items.isEmpty()) { note("Niets gevonden"); return }
-                        grid(items, { o -> showLookupDetail(kind, o) { dialog.dismiss() } }) { o ->
+                        grid(items, { o -> showLookupDetail(kind, o, { dialog.dismiss() }) }) { o ->
                             listOfNotNull(o.optInt("year").takeIf { it > 0 }?.toString(),
                                 if (o.optInt("id") > 0) "✓ in bibliotheek" else "＋ toevoegen").joinToString(" · ")
                         }
