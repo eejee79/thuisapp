@@ -9349,6 +9349,9 @@ class MainActivity : Activity() {
                 background = GradientDrawable().apply { setColor(0xFF1A1A1A.toInt()); cornerRadius = dp(6).toFloat() }
                 layoutParams = LinearLayout.LayoutParams(dp(60), dp(90)).apply { marginEnd = dp(12) }
                 ArrApi.poster(s)?.let { loadImage(this, it) }
+                // Tik op de poster: beschrijving, acteurs, beoordelingen
+                isClickable = true; contentDescription = "Informatie over ${s.optString("title")}"
+                setOnClickListener { showLookupDetail("s", s, {}, fromLibrary = true) }
             })
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -9359,6 +9362,10 @@ class MainActivity : Activity() {
                     textSize = 12f; setTextColor(0xFFA8A8A8.toInt())
                 })
                 if (missing > 0) addView(TextView(this@MainActivity).apply { text = "$missing afleveringen ontbreken"; textSize = 12f; setTextColor(0xFFFFC966.toInt()) })
+                addView(TextView(this@MainActivity).apply {
+                    text = "ⓘ  Over deze serie"; textSize = 13f; setTextColor(0xFF4FC3F7.toInt()); setTypeface(typeface, Typeface.BOLD); setPadding(0, dp(6), 0, 0)
+                    isClickable = true; setOnClickListener { showLookupDetail("s", s, {}, fromLibrary = true) }
+                })
             })
         })
         content.addView(sheetRow("🔍   Ontbrekende zoeken", 0xFF35C5F4.toInt(), dark = true) {
@@ -9530,6 +9537,8 @@ class MainActivity : Activity() {
                 background = GradientDrawable().apply { setColor(0xFF1A1A1A.toInt()); cornerRadius = dp(8).toFloat() }
                 layoutParams = LinearLayout.LayoutParams(dp(100), dp(150)).apply { marginEnd = dp(14) }
                 ArrApi.poster(m)?.let { loadImage(this, it) }
+                isClickable = true; contentDescription = "Informatie over ${m.optString("title")}"
+                setOnClickListener { showLookupDetail("m", m, {}, fromLibrary = true) }
             })
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -9543,6 +9552,10 @@ class MainActivity : Activity() {
                 addView(TextView(this@MainActivity).apply {
                     text = m.optString("overview").ifEmpty { "Geen beschrijving." }; textSize = 13f; setTextColor(0xFFCCCCCC.toInt()); maxLines = 8
                     ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = "ⓘ  Meer info en acteurs"; textSize = 13f; setTextColor(0xFF4FC3F7.toInt()); setTypeface(typeface, Typeface.BOLD); setPadding(0, dp(6), 0, 0)
+                    isClickable = true; setOnClickListener { showLookupDetail("m", m, {}, fromLibrary = true) }
                 })
             })
         })
@@ -10090,7 +10103,7 @@ class MainActivity : Activity() {
     }
 
     /** Details van een zoekresultaat: data, ratings, acteurs (TMDB) en waar te streamen; dan toevoegen. */
-    private fun showLookupDetail(kind: String, o: JSONObject, closeParent: () -> Unit) {
+    private fun showLookupDetail(kind: String, o: JSONObject, closeParent: () -> Unit, fromLibrary: Boolean = false) {
         val name = if (kind == "s") "Sonarr" else "Radarr"
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(18)) }
         val dialog = sheetDialog(ScrollView(this).apply { addView(content) })
@@ -10161,7 +10174,8 @@ class MainActivity : Activity() {
         content.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(castRow) })
         val inLib = o.optInt("id") > 0
         content.addView(View(this), LinearLayout.LayoutParams(1, dp(14)))
-        content.addView(if (inLib) sheetRow("✓   Al in $name · openen", 0xFF1F3A2A.toInt()) {
+        // Vanuit de bibliotheek: geen knop (je komt er al vandaan)
+        if (!fromLibrary) content.addView(if (inLib) sheetRow("✓   Al in $name · openen", 0xFF1F3A2A.toInt()) {
             dialog.dismiss(); openLookup(kind, o, closeParent)
         } else sheetRow("＋   Toevoegen aan $name", if (kind == "s") 0xFF35C5F4.toInt() else 0xFFFFC230.toInt(), dark = true) {
             dialog.dismiss(); addArrObject(kind, o, closeParent)
