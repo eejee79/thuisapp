@@ -8009,6 +8009,8 @@ class MainActivity : Activity() {
                                 d.dismiss()
                                 val (id, room) = rooms[i]
                                 prefs().edit().putString("radio_room_id", id).apply()
+                                // Radio op de Denon: de LG-tv uit (staat hij aan, dan heb je die niet nodig)
+                                if (id == "WOONKAMER" || id == denon?.first) thread { tvOffForRadio() }
                                 if (id != "WOONKAMER") {
                                     if (item != null) playOnMa(item, id, room) else playRadioOnMa(name, id, room)
                                     if (id == denon?.first) zoneUp = false
@@ -8027,6 +8029,13 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    /** LG-tv uitzetten als hij aan staat (bij radio op de Denon). */
+    private fun tvOffForRadio() {
+        val st = runCatching { stateOf(MEDIA_TV)?.optString("state") }.getOrNull()
+        if (st == "on" || st == "playing" || st == "paused" || st == "idle")
+            quietService("media_player/turn_off", JSONObject().put("entity_id", MEDIA_TV))
     }
 
     /** Zender via Music Assistant (radio-provider, bijv. Radio Browser of TuneIn) op een speler afspelen. */
